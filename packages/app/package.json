@@ -1,0 +1,24 @@
+﻿{
+  "name": "@ringko-ai/app",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@ringko-ai/configs": "workspace:*",
+    "@ringko-ai/i18n": "workspace:*",
+    "@ringko-ai/log": "workspace:*",
+    "@ringko-ai/runtime": "workspace:*",
+    "@ringko-ai/sdk": "workspace:*",
+    "@ringko-ai/tui": "workspace:*"
+  },
+  "scripts": {
+    "start": "bun ./app.ts",
+    "build": "bun -e \"import { existsSync, mkdirSync } from 'node:fs'; if (!existsSync('../../dist')) mkdirSync('../../dist', { recursive: true });\" && bun build --compile ./app.ts --outfile ../../dist/rin",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test tests"
+  }
+}

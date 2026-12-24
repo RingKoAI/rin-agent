@@ -1,0 +1,33 @@
+{
+  "name": "@ringko-ai/tui",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@ringko-ai/command": "workspace:*",
+    "@ringko-ai/configs": "workspace:*",
+    "@ringko-ai/i18n": "workspace:*",
+    "@ringko-ai/log": "workspace:*",
+    "@ringko-ai/runtime": "workspace:*",
+    "@ringko-ai/sdk": "workspace:*",
+    "@ringko-ai/session": "workspace:*",
+    "@ringko-ai/tool": "workspace:*",
+    "ink": "^7.1.1",
+    "marked": "^16.4.2",
+    "react": "^19.3.1",
+    "string-width": "^7.2.0",
+    "wrap-ansi": "^9.0.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test tests --timeout 30000"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@xterm/headless": "^6.0.0"
+  }
+}

@@ -1,0 +1,113 @@
+diff --git a/build/hooks/use-input.d.ts b/build/hooks/use-input.d.ts
+index d8b949aa2730f0d4a9ccd8cad7dff838b8b52862..4c24601ff162667f47403c68ab50d0ae511d99ab 100644
+--- a/build/hooks/use-input.d.ts
++++ b/build/hooks/use-input.d.ts
+@@ -105,6 +105,8 @@ type Options = {
+     @default true
+     */
+     isActive?: boolean;
++    /** SGR wheel press, in zero-based terminal cells; -1 up, 1 down. */
++    onMouseWheel?: (x: number, y: number, direction: -1 | 1) => void;
+ };
+ /**
+ A React hook that returns `void` and handles user input.
+diff --git a/build/hooks/use-input.js b/build/hooks/use-input.js
+index 5d8370602e76917004b14be3fd837c1ad07c6d0d..fe496a477f09377f1408e8666ef41f3a06512991 100644
+--- a/build/hooks/use-input.js
++++ b/build/hooks/use-input.js
+@@ -37,6 +37,14 @@ const useInput = (inputHandler, options = {}) => {
+         };
+     }, [options.isActive, setRawMode]);
+     const handleData = useEffectEvent((data) => {
++        const mouse = /^\u001B\[<(\d+);(\d+);(\d+)([Mm])$/.exec(data);
++        if (mouse) {
++            const button = Number(mouse[1]) & ~28; // Ignore Shift, Alt and Ctrl.
++            if (mouse[4] === 'M' && (button === 64 || button === 65)) {
++                options.onMouseWheel?.(Number(mouse[2]) - 1, Number(mouse[3]) - 1, button === 64 ? -1 : 1);
++            }
++            return; // Clicks, releases and wheel reports are never keyboard text.
++        }
+         const keypress = parseKeypress(data);
+         const key = {
+             upArrow: keypress.name === 'up',
+diff --git a/build/ink.js b/build/ink.js
+index 0082666b281ec2db77b875d6b8460bcc19a59ce7..d25f2d505a676d4f81eddb78da892487f4673b95 100644
+--- a/build/ink.js
++++ b/build/ink.js
+@@ -546,6 +546,7 @@ export default class Ink {
+                 // buffer switch adds fragile lifecycle-specific behavior, so Ink keeps
+                 // alternate-screen teardown intentionally simple and best-effort.
+                 if (this.alternateScreen) {
++                    if (!this.isSuspended) this.setMouseTracking(false);
+                     this.writeBestEffort(this.options.stdout, ansiEscapes.exitAlternativeScreen);
+                     this.writeBestEffort(this.options.stdout, showCursorEscape);
+                     this.alternateScreen = false;
+@@ -696,11 +697,17 @@ export default class Ink {
+         };
+         return { resume, [Symbol.asyncDispose]: resume };
+     }
++    setMouseTracking(enabled) {
++        if (this.options.mouseTracking && this.options.stdin.isTTY) {
++            this.writeBestEffort(this.options.stdout, enabled ? '\u001B[?1006h\u001B[?1000h' : '\u001B[?1000l\u001B[?1006l');
++        }
++    }
+     setAlternateScreen(enabled) {
+         this.alternateScreen = this.resolveAlternateScreenOption(enabled, this.interactive);
+         if (this.alternateScreen) {
+             this.writeBestEffort(this.options.stdout, ansiEscapes.enterAlternativeScreen);
+             this.writeBestEffort(this.options.stdout, hideCursorEscape);
++            this.setMouseTracking(true);
+         }
+     }
+     resolveInteractiveOption(interactive) {
+@@ -746,6 +753,9 @@ export default class Ink {
+         return this.nextRenderCommit.promise;
+     }
+     renderInteractiveFrame(output, outputHeight, staticOutput) {
++        // useCursor clears the declared position on unmount. Replay it on sibling-only
++        // frames too (e.g. a spinner tick that did not re-render the focused input).
++        if (this.cursorPosition) this.log.setCursorPosition(this.cursorPosition);
+         const hasStaticOutput = staticOutput !== '';
+         const isTty = this.options.stdout.isTTY;
+         // Detect fullscreen: output fills or exceeds terminal height.
+@@ -892,6 +902,7 @@ export default class Ink {
+                     this.writeBestEffort(this.options.stdout, '\u001B[<u');
+                 }
+                 if (this.alternateScreen) {
++                    this.setMouseTracking(false);
+                     this.writeBestEffort(this.options.stdout, ansiEscapes.exitAlternativeScreen);
+                 }
+             }
+@@ -926,6 +937,7 @@ export default class Ink {
+         if (canWriteToStdout) {
+             if (this.alternateScreen) {
+                 this.writeBestEffort(this.options.stdout, ansiEscapes.enterAlternativeScreen);
++                this.setMouseTracking(true);
+             }
+             if (this.kittyProtocolEnabled && this.kittyFlags) {
+                 this.writeBestEffort(this.options.stdout, `\u001B[>${resolveFlags(this.kittyFlags)}u`);
+diff --git a/build/input-parser.js b/build/input-parser.js
+index 27446479b370b0f47f7c5d9a0d0b9014f26985fd..9aa8314beb5a56c6310c80365da22ffb75ea028a 100644
+--- a/build/input-parser.js
++++ b/build/input-parser.js
+@@ -176,6 +176,7 @@ export const createInputParser = () => {
+             // marker (`\u001B[200` and then `~`) or while waiting for paste end.
+             return (pending.startsWith(escape) &&
+                 !pending.startsWith(pasteStart) &&
++                !(pending.startsWith('\u001B[<') && pending.length <= 32) &&
+                 pending !== '\u001B[200');
+         },
+         flushPendingEscape() {
+diff --git a/build/render.d.ts b/build/render.d.ts
+index 867edcaf84fe7229c30fb072227a10c2a97ba1c1..45af4517b82cf09ccd8b3db8202f407dd853ae45 100644
+--- a/build/render.d.ts
++++ b/build/render.d.ts
+@@ -116,6 +116,8 @@ export type RenderOptions = {
+     @default false
+     */
+     alternateScreen?: boolean;
++    /** Request SGR mouse reports while the interactive alternate screen owns the TTY. */
++    mouseTracking?: boolean;
+ };
+ export type Instance = {
+     /**

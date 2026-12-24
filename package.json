@@ -1,0 +1,27 @@
+{
+  "name": "@ringko-ai/rin-agent",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "main": "./packages/app/index.ts",
+  "exports": {
+    ".": "./packages/app/index.ts"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "start": "bun ./packages/app/app.ts",
+    "build": "pnpm --filter @ringko-ai/app run build",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "lint": "oxlint packages"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "ink": "^7.1.1",
+    "oxlint": "^1.98.0",
+    "react": "^19.3.1",
+    "react-devtools-core": "^8.0.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "@ringko-ai/plugins",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "dependencies": {
+    "@ringko-ai/command": "workspace:*",
+    "@ringko-ai/configs": "workspace:*",
+    "@ringko-ai/log": "workspace:*",
+    "@ringko-ai/tool": "workspace:*",
+    "@ringko-ai/workflow": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test tests"
+  }
+}
