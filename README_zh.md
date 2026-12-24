@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./icons/rin.svg" width="64" height="64" alt="凛 Agent" />
+</p>
+
 # 凛 Agent (Rin Agent)
 
 [English](./README.md) | [中文](./README_zh.md)
