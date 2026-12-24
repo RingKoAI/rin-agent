@@ -1,12 +1,15 @@
-<p align="center">
-  <img src="./icons/rin.svg" width="64" height="64" alt="凛 Agent" />
-</p>
-
-# 凛 Agent (Rin Agent)
-
-[English](./README.md) | [中文](./README_zh.md)
-
-可编排的 AI 智能体运行时与工具链，提供统一命令行入口（`rin`）、交互式终端 TUI、WebUI、多智能体 Swarm 编排、无人值守 Autopilot 持续迭代模式以及可扩展插件系统。
+<div align="center">
+  <img src="./icons/rin.svg" width="72" height="72" alt="凛 Agent" />
+  <h1>凛 Agent (Rin Agent)</h1>
+  <p>可编排的 AI 智能体运行时，提供统一 CLI、TUI、WebUI、Autopilot 持续迭代与插件系统。</p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0--NC-blue.svg" alt="License" /></a>
+    <img src="https://img.shields.io/badge/node-%E2%89%A524-brightgreen.svg" alt="Node.js" />
+    <img src="https://img.shields.io/badge/bun-%E2%89%A51.2-f9f1e1.svg" alt="Bun" />
+    <a href="https://github.com/RingKoAI/rin-agent/stargazers"><img src="https://img.shields.io/github/stars/RingKoAI/rin-agent" alt="GitHub Stars" /></a>
+  </p>
+  <p><a href="./README.md">English</a> | 简体中文</p>
+</div>
 
 > **AI 智能体协同开发**：本项目在 AI Agent 辅助下完成架构演进与实现，所有核心路径均通过类型检查、代码规范检查与自动化测试验证，但仍可能存在意料之外的 Bug、安全漏洞或尚未完善的功能。如遇问题，欢迎提交 [Issue](https://github.com/RingKoAI/rin-agent/issues) 或 [Pull Request](https://github.com/RingKoAI/rin-agent/pulls)；如发现安全漏洞，建议直接通过邮件 [contact@ringkoai.com](mailto:contact@ringkoai.com) 联系。
 

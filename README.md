@@ -1,12 +1,15 @@
-<p align="center">
-  <img src="./icons/rin.svg" width="64" height="64" alt="Rin Agent" />
-</p>
-
-# Rin Agent (凛 Agent)
-
-[English](./README.md) | [中文](./README_zh.md)
-
-An orchestratable AI agent harness with a unified CLI (`rin`), interactive TUI, WebUI, multi-agent swarm orchestration, autonomous Autopilot mode, and extensible plugin system.
+<div align="center">
+  <img src="./icons/rin.svg" width="72" height="72" alt="Rin Agent" />
+  <h1>Rin Agent</h1>
+  <p>An orchestratable AI agent harness with unified CLI, TUI, WebUI, Autopilot, and plugins.</p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0--NC-blue.svg" alt="License" /></a>
+    <img src="https://img.shields.io/badge/node-%E2%89%A524-brightgreen.svg" alt="Node.js" />
+    <img src="https://img.shields.io/badge/bun-%E2%89%A51.2-f9f1e1.svg" alt="Bun" />
+    <a href="https://github.com/RingKoAI/rin-agent/stargazers"><img src="https://img.shields.io/github/stars/RingKoAI/rin-agent" alt="GitHub Stars" /></a>
+  </p>
+  <p>English | <a href="./README_zh.md">简体中文</a></p>
+</div>
 
 > **Built with AI Agents**: This project was designed and iterated with the assistance of AI coding agents. All core paths are verified with typechecking, linting, and automated tests, though unexpected bugs, security vulnerabilities, or unimplemented features may still exist. If you run into any issues, please open an [Issue](https://github.com/RingKoAI/rin-agent/issues) or submit a [Pull Request](https://github.com/RingKoAI/rin-agent/pulls); for security vulnerabilities, please contact [contact@ringkoai.com](mailto:contact@ringkoai.com) directly.
 
