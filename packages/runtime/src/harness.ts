@@ -2,6 +2,7 @@ import { CommandRegistry, createDefaultCommandRegistry, type CommandResult } fro
 import {
   DEFAULT_COMPACTION_SETTINGS,
   instructionsText,
+  isCapabilityAllowed,
   isThinkingLevel,
   loadInstructions,
   resolveConfiguredModel,
@@ -14,6 +15,7 @@ import {
   type ThinkingLevel,
   type WorkflowPreset,
 } from "@ringko-ai/configs";
+import { EventBus, TimerScheduler, WakeupQueue, formatWakeupPrompt } from "@ringko-ai/event";
 import { Logger } from "@ringko-ai/log";
 import { PluginRegistry, discoverAndLoadPlugins } from "@ringko-ai/plugins";
 import {
@@ -39,7 +41,9 @@ import {
   SkillRegistry,
   TodoStore,
   ToolRegistry,
+  askUserTool,
   createTaskTool,
+  createTodoTools,
   deleteFileTool,
   grepTool,
   readFileTool,
@@ -47,26 +51,37 @@ import {
   shellTool,
   treeTool,
   writeFileTool,
+  type SubtaskRequest,
   type SubtaskRunner,
+  type TodoItem,
   type ToolContext,
   type ToolDefinition,
+  type ToolResult,
 } from "@ringko-ai/tool";
 import {
+  SUBSWARM_REPORTING_RULES,
   SwarmMessageBoard,
   SwarmRoster,
   SwarmRouter,
   WorkflowRegistry,
+  getBuiltinRolePreset,
   type BoardMessage,
   type RosterMember,
   type SwarmCapability,
+  type SwarmRoleDef,
 } from "@ringko-ai/workflow";
 import { resolveProviderAuth } from "./credentials.ts";
 import { createRuntime, type RinRuntime, type RuntimeOptions } from "./orchestrator.ts";
+import { runtimeSystemPrompt } from "./runtime-prompt.ts";
+import { NATIVE_SWARM_COORDINATOR_GUIDE } from "./swarm/prompts.ts";
+import { SwarmManager, type SwarmManagerOptions } from "./swarm/manager.ts";
 
 export interface DefaultToolRegistryOptions {
   readonly taskRunner?: SubtaskRunner;
   readonly currentDepth?: number;
   readonly maxDepth?: number;
+  readonly todos?: TodoStore;
+  readonly onTodoChange?: (items: readonly TodoItem[]) => void;
 }
 
 /**
@@ -76,6 +91,10 @@ export function createDefaultToolRegistry(
   options: DefaultToolRegistryOptions = {},
 ): ToolRegistry {
   const registry = new ToolRegistry();
+  const [todoReadTool, todoWriteTool] = createTodoTools(
+    options.todos ?? new TodoStore(),
+    options.onTodoChange,
+  );
   registry
     .register(readFileTool)
     .register(writeFileTool)
@@ -83,6 +102,9 @@ export function createDefaultToolRegistry(
     .register(treeTool)
     .register(grepTool)
     .register(shellTool)
+    .register(askUserTool)
+    .register(todoReadTool)
+    .register(todoWriteTool)
     .register(
       createTaskTool(options.taskRunner, {
         ...(options.currentDepth !== undefined ? { currentDepth: options.currentDepth } : {}),
@@ -114,12 +136,17 @@ export interface HarnessOptions extends RuntimeOptions {
   readonly commands?: CommandRegistry;
   readonly scheduler?: TaskScheduler;
   readonly workflows?: WorkflowRegistry;
+  readonly events?: EventBus;
+  readonly wakeups?: WakeupQueue;
+  readonly timers?: TimerScheduler;
   readonly pluginRegistry?: PluginRegistry;
   readonly skills?: SkillRegistry;
   readonly pluginConfigs?: readonly PluginConfigEntry[];
   readonly env?: NodeJS.ProcessEnv;
   readonly providerTimeoutMs?: number;
   readonly providerMaxRetries?: number;
+  /** Native swarm timers and injected dependencies; defaults are production settings. */
+  readonly swarm?: SwarmManagerOptions;
   /** Selected thinking level; mapped per model via reasoningEfforts, omitted for provider default. */
   readonly thinkingLevel?: ThinkingLevel;
   /** Auto-compaction / context pruning settings (enabled by default). */
@@ -138,9 +165,12 @@ export interface RunPromptOptions {
   readonly sessionId?: string;
   readonly model?: string;
   readonly systemPrompt?: string;
+  /** Optional stable marker placed at the start of the recorded user message, before pending wakeup notifications. */
+  readonly promptPrefix?: string;
   readonly maxTurns?: number;
   readonly signal?: AbortSignal;
   readonly requestApproval?: ToolContext["requestApproval"];
+  readonly askUser?: ToolContext["askUser"];
   readonly onEvent?: (event: AgentEvent) => void;
 }
 
@@ -150,6 +180,36 @@ export interface RunPromptResult {
   readonly sessionId: string;
   readonly result: AgentRunResult;
 }
+
+interface SessionAgentTurnOptions {
+  readonly sessionId: string;
+  readonly prompt: string;
+  readonly resolved: ResolvedClient;
+  readonly systemPrompt?: string;
+  readonly tools: ToolRegistry;
+  readonly workspace: string;
+  readonly maxTurns?: number;
+  readonly signal?: AbortSignal;
+  readonly requestApproval?: ToolContext["requestApproval"];
+  readonly askUser?: ToolContext["askUser"];
+  readonly stopTools?: ReadonlySet<string>;
+  readonly onEvent?: (event: AgentEvent) => void;
+}
+
+export interface SwarmWorkerTurnRequest {
+  readonly sessionId: string;
+  readonly prompt: string;
+  readonly modelSelector: string;
+  readonly rolePrompt: string;
+  readonly workspace: string;
+  readonly tools: ToolRegistry;
+  readonly signal?: AbortSignal;
+  readonly maxTurns?: number;
+  readonly stopTools?: readonly string[];
+  readonly onEvent?: (event: AgentEvent) => void;
+}
+
+export const DEFAULT_SWARM_WORKER_MAX_TURNS = 50;
 
 export interface AutopilotIterationInfo {
   readonly iteration: number;
@@ -180,6 +240,7 @@ export interface RunSwarmOptions {
   readonly workflowId?: string;
   readonly signal?: AbortSignal;
   readonly requestApproval?: ToolContext["requestApproval"];
+  readonly askUser?: ToolContext["askUser"];
   readonly onBoardMessage?: (msg: BoardMessage) => void;
 }
 
@@ -189,6 +250,12 @@ function toToolSpec(tool: ToolDefinition<unknown>): ToolSpec {
     description: tool.description,
     inputSchema: tool.inputSchema,
   };
+}
+
+function toSortedToolSpecs(tools: readonly ToolDefinition<unknown>[]): ToolSpec[] {
+  return [...tools]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(toToolSpec);
 }
 
 function toChatMessages(messages: readonly SessionMessage[]): ChatMessage[] {
@@ -247,9 +314,16 @@ export class AgentHarness {
   readonly commands: CommandRegistry;
   readonly scheduler: TaskScheduler;
   readonly workflows: WorkflowRegistry;
+  readonly events: EventBus;
+  readonly wakeups: WakeupQueue;
+  readonly timers: TimerScheduler;
   readonly plugins: PluginRegistry;
   readonly skills: SkillRegistry;
   readonly env: NodeJS.ProcessEnv;
+  /** Native swarm lifecycle: persistent board, roster, worker runs, and monitor timers. */
+  readonly swarm: SwarmManager;
+  /** Tool names present before plugin loading; native swarm workers only inherit these. */
+  private readonly coreToolNames: ReadonlySet<string>;
   thinkingLevel: ThinkingLevel | undefined;
   private compactionSettings: CompactionSettings;
   private readonly pluginConfigs: readonly PluginConfigEntry[] | undefined;
@@ -257,8 +331,10 @@ export class AgentHarness {
 
   private readonly providerTimeoutMs: number | undefined;
   private readonly providerMaxRetries: number | undefined;
+  private readonly startedAt: Date;
 
   constructor(options: HarnessOptions = {}) {
+    this.startedAt = new Date();
     this.env = options.env ?? process.env;
     this.runtime = options.runtime ?? createRuntime(options);
     this.logger = options.logger ?? new Logger({ minLevel: "info" });
@@ -267,7 +343,21 @@ export class AgentHarness {
       env: this.env,
     });
     this.todos = options.todos ?? new TodoStore();
-    this.tools = options.tools ?? createDefaultToolRegistry();
+    this.events = options.events ?? new EventBus();
+    this.wakeups = options.wakeups ?? new WakeupQueue({ bus: this.events });
+    this.timers = options.timers ?? new TimerScheduler({ bus: this.events, wakeups: this.wakeups });
+    this.tools = options.tools ?? createDefaultToolRegistry({
+      taskRunner: (request, ctx) => this.runSubtask(request, ctx),
+      todos: this.todos,
+      onTodoChange: (items) => {
+        this.events.emit({
+          kind: "todo.updated",
+          source: "todo_write",
+          payload: { items },
+        });
+      },
+    });
+    this.coreToolNames = new Set(this.tools.list().map((tool) => tool.name));
     this.commands = options.commands ?? createDefaultCommandRegistry();
     this.scheduler = options.scheduler ?? new TaskScheduler();
     this.workflows = options.workflows ?? new WorkflowRegistry();
@@ -285,15 +375,42 @@ export class AgentHarness {
       ...options.compaction,
       ...(options.contextCompaction !== undefined ? { enabled: options.contextCompaction } : {}),
     });
+    this.swarm = new SwarmManager(this, options.swarm);
   }
 
-  /** Load ambient AGENTS.md/CLAUDE.md instructions and combine with an explicit prompt. */
-  private buildSystemPrompt(explicit?: string): string | undefined {
+  /**
+   * Load Rin runtime identity/environment, ambient AGENTS.md/CLAUDE.md instructions,
+   * loaded skills, and an explicit prompt. The workspace override lets a swarm worker
+   * describe its isolated worktree/clone without changing the harness workspace.
+   */
+  private buildSystemPrompt(
+    explicit?: string,
+    modelId?: string,
+    workspace = this.runtime.workspace,
+    coordinatorSwarm = false,
+  ): string {
+    const runtimeBlock = runtimeSystemPrompt({
+      workspace,
+      mode: this.runtime.mode,
+      workflow: this.runtime.workflow,
+      ...(modelId !== undefined ? { modelId } : {}),
+      now: this.startedAt,
+    });
     const projectInstructions = instructionsText(
-      loadInstructions({ cwd: this.runtime.workspace, env: this.env }),
+      loadInstructions({ cwd: workspace, env: this.env }),
     );
-    const parts = [projectInstructions, explicit ?? ""].filter((part) => part.trim().length > 0);
-    return parts.length > 0 ? parts.join("\n\n") : undefined;
+    const loadedSkills = [...this.skills.list()].sort((a, b) => a.name.localeCompare(b.name));
+    const skillsSection =
+      loadedSkills.length > 0
+        ? [
+            "Available Skills (read SKILL.md when relevant):",
+            ...loadedSkills.map((skill) => `- ${skill.name}: ${skill.description} (${skill.path})`),
+          ].join("\n")
+        : "";
+    const swarmSection = coordinatorSwarm ? NATIVE_SWARM_COORDINATOR_GUIDE : "";
+    return [runtimeBlock, projectInstructions, skillsSection, swarmSection, explicit ?? ""]
+      .filter((part) => part.trim().length > 0)
+      .join("\n\n");
   }
 
   /** Configured model context window, or the SDK default when unset. */
@@ -415,50 +532,18 @@ export class AgentHarness {
     };
   }
 
-  /**
-   * Run a single-agent prompt, resuming or creating a persistent session and recording events.
-   */
-  async runPrompt(
-    prompt: string,
-    options: RunPromptOptions = {},
-  ): Promise<RunPromptResult> {
-    await this.loadPlugins();
-    if (typeof prompt !== "string" || prompt.trim().length === 0) {
-      throw new RangeError("Prompt must be a non-empty string.");
-    }
+  /** Run one Agent turn against an existing session with a caller-supplied tool registry. */
+  private async runSessionAgentTurn(options: SessionAgentTurnOptions): Promise<AgentRunResult> {
+    const { sessionId, resolved, tools, workspace } = options;
+    const initialMessages = toChatMessages(replayMessages(this.sessions.readEvents(sessionId)));
+    this.sessions.append(sessionId, { type: "user", content: options.prompt });
 
-    const systemPrompt = this.buildSystemPrompt(options.systemPrompt);
-    const resolved = await this.createClient(options.model);
-    const selector = `${resolved.provider}/${resolved.model}`;
-
-    let sessionId: string;
-    let initialMessages: ChatMessage[] = [];
-    if (options.sessionId !== undefined) {
-      const existing = this.sessions.getMeta(options.sessionId);
-      if (!existing) {
-        throw new Error(`Session "${options.sessionId}" not found.`);
-      }
-      sessionId = existing.id;
-      const history = this.sessions.readEvents(sessionId);
-      initialMessages = toChatMessages(replayMessages(history));
-    } else {
-      const created = this.sessions.create({
-        title: prompt.trim().slice(0, 80),
-        model: selector,
-        mode: this.runtime.mode,
-        workflow: this.runtime.workflow,
-      });
-      sessionId = created.id;
-    }
-
-    this.sessions.append(sessionId, { type: "user", content: prompt });
-
-    const toolSpecs = this.tools.list().map(toToolSpec);
+    const toolSpecs = toSortedToolSpecs(tools.list());
     const reasoningEffort = this.wireForModel(resolved.provider, resolved.model);
     const agent = new Agent({
       client: resolved.client,
       model: resolved.model,
-      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+      ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
       tools: toolSpecs,
       initialMessages,
       ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
@@ -472,21 +557,20 @@ export class AgentHarness {
       },
       executeTool: async (call, signal) => {
         const ctx: ToolContext = {
-          workspace: this.runtime.workspace,
+          workspace,
           mode: this.runtime.mode,
           workflow: this.runtime.workflow,
           ...(signal ?? options.signal ? { signal: signal ?? options.signal } : {}),
           ...(options.requestApproval !== undefined ? { requestApproval: options.requestApproval } : {}),
+          ...(options.askUser !== undefined ? { askUser: options.askUser } : {}),
         };
-        const result = await this.tools.execute(
-          call.name,
-          safeJsonParseObject(call.arguments),
-          ctx,
-        );
+        const result = await tools.execute(call.name, safeJsonParseObject(call.arguments), ctx);
+        const stop = result.ok && options.stopTools?.has(call.name) === true;
         return {
           ok: result.ok,
           output: result.output,
           ...(result.error !== undefined ? { error: result.error } : {}),
+          ...(stop ? { stop: true } : {}),
         };
       },
       sessionSink: {
@@ -500,7 +584,30 @@ export class AgentHarness {
           this.appendRetainedEvents(sessionId, record.retained);
         },
         onEvent: (event) => {
-          if (event.type === "tool_call") {
+          if (event.type === "turn_start" || event.type === "turn_end") {
+            this.events.emit({
+              kind: "agent.turn",
+              sessionId,
+              payload: event,
+            });
+          } else if (event.type === "reasoning_delta") {
+            this.events.emit({
+              kind: "agent.thinking",
+              sessionId,
+              payload: { text: event.text },
+            });
+          } else if (event.type === "text_delta") {
+            this.events.emit({
+              kind: "agent.text",
+              sessionId,
+              payload: { text: event.text },
+            });
+          } else if (event.type === "tool_call") {
+            this.events.emit({
+              kind: "agent.tool_call",
+              sessionId,
+              payload: event.toolCall,
+            });
             this.sessions.append(sessionId, {
               type: "tool_call",
               toolCallId: event.toolCall.id,
@@ -508,6 +615,15 @@ export class AgentHarness {
               arguments: event.toolCall.arguments,
             });
           } else if (event.type === "tool_result") {
+            this.events.emit({
+              kind: "agent.tool_result",
+              sessionId,
+              payload: {
+                toolCallId: event.toolCallId,
+                name: event.name,
+                ok: event.result.ok,
+              },
+            });
             this.sessions.append(sessionId, {
               type: "tool_result",
               toolCallId: event.toolCallId,
@@ -522,17 +638,158 @@ export class AgentHarness {
     });
 
     const result = await agent.run(
-      prompt,
+      options.prompt,
       options.signal !== undefined ? { signal: options.signal } : undefined,
     );
 
-    this.sessions.append(sessionId, {
-      type: "assistant",
-      content: result.content,
-      ...(result.reasoningContent !== undefined ? { reasoningContent: result.reasoningContent } : {}),
+    // A tool-requested stop ends with tool results and no final assistant message.
+    if (result.stopReason !== "tool_stop") {
+      this.sessions.append(sessionId, {
+        type: "assistant",
+        content: result.content,
+        ...(result.reasoningContent !== undefined ? { reasoningContent: result.reasoningContent } : {}),
+      });
+    }
+
+    return result;
+  }
+
+  /**
+   * Run a single-agent prompt, resuming or creating a persistent session and recording events.
+   */
+  async runPrompt(
+    prompt: string,
+    options: RunPromptOptions = {},
+  ): Promise<RunPromptResult> {
+    await this.loadPlugins();
+    if (typeof prompt !== "string" || prompt.trim().length === 0) {
+      throw new RangeError("Prompt must be a non-empty string.");
+    }
+
+    const resolved = await this.createClient(options.model);
+    const selector = `${resolved.provider}/${resolved.model}`;
+
+    let sessionId: string;
+    if (options.sessionId !== undefined) {
+      const existing = this.sessions.getMeta(options.sessionId);
+      if (!existing) {
+        throw new Error("Session \"" + options.sessionId + "\" not found.");
+      }
+      sessionId = existing.id;
+    } else {
+      const created = this.sessions.create({
+        title: prompt.trim().slice(0, 80),
+        model: selector,
+        mode: this.runtime.mode,
+        workflow: this.runtime.workflow,
+      });
+      sessionId = created.id;
+    }
+
+    const pendingWakeups = this.wakeups.drain(sessionId);
+    const promptPrefix = options.promptPrefix?.trim();
+    const promptSections: string[] = [];
+    if (promptPrefix !== undefined && promptPrefix.length > 0) {
+      promptSections.push(promptPrefix);
+    }
+    if (pendingWakeups.length > 0) {
+      promptSections.push(formatWakeupPrompt(pendingWakeups));
+    }
+    promptSections.push(prompt);
+    const effectivePrompt = promptSections.join("\n\n");
+    const canOrchestrate = this.runtime.canUse("orchestrate");
+    const systemPrompt = this.buildSystemPrompt(
+      options.systemPrompt,
+      selector,
+      this.runtime.workspace,
+      canOrchestrate,
+    );
+    const toolsForRun = canOrchestrate ? this.coordinatorToolRegistry(sessionId) : this.tools;
+
+    const result = await this.runSessionAgentTurn({
+      sessionId,
+      prompt: effectivePrompt,
+      resolved,
+      systemPrompt,
+      tools: toolsForRun,
+      workspace: this.runtime.workspace,
+      ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options.requestApproval !== undefined ? { requestApproval: options.requestApproval } : {}),
+      ...(options.askUser !== undefined ? { askUser: options.askUser } : {}),
+      ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
     });
 
     return { sessionId, result };
+  }
+
+  /**
+   * Per-run tool registry for the main conversation. Swarm tools are added only here,
+   * never to the shared harness registry, so dispatch_task sub-agents never inherit them.
+   */
+  private coordinatorToolRegistry(sessionId: string): ToolRegistry {
+    const registry = new ToolRegistry();
+    for (const tool of this.tools.list()) registry.register(tool);
+    if (this.runtime.canUse("orchestrate")) {
+      for (const tool of this.swarm.createCoordinatorTools(sessionId)) registry.register(tool);
+    }
+    return registry;
+  }
+
+  /**
+   * Tools a swarm worker inherits from the base registry: pre-plugin core tools only,
+   * filtered by the role capabilities. Sub-agents and user prompts are excluded because
+   * background workers have no approval or user interaction channel of their own.
+   */
+  createSwarmWorkerToolRegistry(capabilities: readonly SwarmCapability[]): ToolRegistry {
+    const allowed = new Set<SwarmCapability>(capabilities);
+    const registry = new ToolRegistry();
+    for (const tool of this.tools.list()) {
+      if (!this.coreToolNames.has(tool.name)) continue;
+      if (tool.name === "ask_user" || tool.name === "dispatch_task") continue;
+      if (!allowed.has(tool.riskLevel)) continue;
+      registry.register(tool);
+    }
+    return registry;
+  }
+
+  /**
+   * Run one turn for a native swarm worker. The worker owns its session history and
+   * workspace; this method resolves its model, builds the role prompt from the session
+   * and workspace, and records events in the worker session.
+   */
+  async runSwarmWorkerTurn(request: SwarmWorkerTurnRequest): Promise<AgentRunResult> {
+    if (typeof request.prompt !== "string" || request.prompt.trim().length === 0) {
+      throw new RangeError("Swarm worker prompt must be a non-empty string.");
+    }
+    if (typeof request.rolePrompt !== "string" || request.rolePrompt.trim().length === 0) {
+      throw new RangeError("Swarm worker role prompt must be a non-empty string.");
+    }
+    if (typeof request.workspace !== "string" || request.workspace.trim().length === 0 || request.workspace.includes("\0")) {
+      throw new RangeError("Swarm worker workspace must be a non-empty path without NUL bytes.");
+    }
+    if (this.sessions.getMeta(request.sessionId) === undefined) {
+      throw new Error("Session \"" + request.sessionId + "\" not found.");
+    }
+
+    await this.loadPlugins();
+    const resolved = await this.createClient(request.modelSelector);
+    const selector = `${resolved.provider}/${resolved.model}`;
+    const systemPrompt = this.buildSystemPrompt(request.rolePrompt, selector, request.workspace);
+    const stopTools = new Set(request.stopTools ?? []);
+
+    return await this.runSessionAgentTurn({
+      sessionId: request.sessionId,
+      prompt: request.prompt,
+      resolved,
+      systemPrompt,
+      tools: request.tools,
+      workspace: request.workspace,
+      maxTurns: request.maxTurns ?? DEFAULT_SWARM_WORKER_MAX_TURNS,
+      ...(request.signal !== undefined ? { signal: request.signal } : {}),
+      ...(stopTools.size > 0 ? { stopTools } : {}),
+      ...(request.onEvent !== undefined ? { onEvent: request.onEvent } : {}),
+    });
   }
 
   /**
@@ -592,6 +849,7 @@ export class AgentHarness {
             ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
             signal: loopAbort.signal,
             ...(options.requestApproval !== undefined ? { requestApproval: options.requestApproval } : {}),
+            ...(options.askUser !== undefined ? { askUser: options.askUser } : {}),
             ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
           });
 
@@ -654,6 +912,178 @@ export class AgentHarness {
     }
   }
 
+  /** Resolve a subtask role from built-in presets, registered workflows, or a scoped default. */
+  resolveSubtaskRole(roleName: string): SwarmRoleDef {
+    const preset = getBuiltinRolePreset(roleName);
+    if (preset !== undefined) {
+      return preset;
+    }
+    const normalized = roleName.trim().toLowerCase();
+    for (const workflow of this.workflows.list()) {
+      const match = workflow.roles.find((role) => role.name.toLowerCase() === normalized);
+      if (match !== undefined) {
+        return match;
+      }
+    }
+    return {
+      name: normalized,
+      description: `Scoped subtask worker "${normalized}".`,
+      systemPrompt: `Execute the assigned "${normalized}" subtask cleanly within your workspace boundaries.\n\n${SUBSWARM_REPORTING_RULES}`,
+      capabilities: ["read", "write", "execute"],
+    };
+  }
+
+  /**
+   * Execute a scoped sub-agent task dispatched via `dispatch_task` in orchestrator or autopilot mode.
+   */
+  async runSubtask(request: SubtaskRequest, ctx: ToolContext): Promise<ToolResult> {
+    await this.loadPlugins();
+    if (ctx.signal?.aborted) {
+      return { ok: false, output: "", error: "Subtask cancelled before execution." };
+    }
+    if (!isCapabilityAllowed(ctx.mode, "orchestrate")) {
+      return {
+        ok: false,
+        output: "",
+        error: `Subtask dispatch is denied in "${ctx.mode}" mode.`,
+      };
+    }
+
+    const roleDef = this.resolveSubtaskRole(request.role);
+    const modelSelector =
+      request.model
+      ?? this.runtime.resolveRoleModel(roleDef.name)?.selector
+      ?? roleDef.model
+      ?? this.runtime.model?.selector;
+    if (modelSelector === undefined) {
+      return {
+        ok: false,
+        output: "",
+        error: `No model configured for subtask role "${roleDef.name}".`,
+      };
+    }
+
+    let resolved: ResolvedClient;
+    try {
+      resolved = await this.createClient(modelSelector);
+    } catch (error) {
+      return { ok: false, output: "", error: errorMessageOf(error) };
+    }
+
+    const childRegistry = new ToolRegistry();
+    for (const tool of this.tools.list()) {
+      if (tool.name !== "dispatch_task") {
+        childRegistry.register(tool);
+      }
+    }
+    childRegistry.register(
+      createTaskTool((nextRequest, nextCtx) => this.runSubtask(nextRequest, nextCtx), {
+        currentDepth: request.depth,
+        maxDepth: request.maxDepth,
+      }),
+    );
+    const allowedTools = filterToolsByCapabilities(childRegistry, roleDef.capabilities);
+    const allowedNames = new Set(allowedTools.map((tool) => tool.name));
+    const roleEffort = this.wireForModel(resolved.provider, resolved.model);
+    const roleSystemPrompt = this.buildSystemPrompt(
+      roleDef.systemPrompt,
+      `${resolved.provider}/${resolved.model}`,
+    );
+    this.events.emit({
+      kind: "sub.started",
+      source: roleDef.name,
+      payload: { role: roleDef.name, model: `${resolved.provider}/${resolved.model}`, depth: request.depth },
+    });
+
+    try {
+      const agent = new Agent({
+        client: resolved.client,
+        model: resolved.model,
+        ...(roleSystemPrompt !== undefined ? { systemPrompt: roleSystemPrompt } : {}),
+        tools: toSortedToolSpecs(allowedTools),
+        ...(roleEffort !== undefined ? { reasoningEffort: roleEffort } : {}),
+        contextWindow: this.contextWindowFor(resolved.provider, resolved.model),
+        contextCompaction: this.compactionSettings.enabled,
+        compaction: {
+          ratio: this.compactionSettings.ratio,
+          keepRecent: this.compactionSettings.keepRecent,
+          margin: this.compactionSettings.margin,
+        },
+        executeTool: async (call, callSignal) => {
+          if (!allowedNames.has(call.name)) {
+            return {
+              ok: false,
+              output: "",
+              error: `Tool "${call.name}" is not allowed for role "${roleDef.name}".`,
+            };
+          }
+          const childCtx: ToolContext = {
+            workspace: ctx.workspace,
+            mode: ctx.mode,
+            workflow: ctx.workflow,
+            ...(callSignal ?? ctx.signal ? { signal: callSignal ?? ctx.signal } : {}),
+            ...(ctx.requestApproval !== undefined ? { requestApproval: ctx.requestApproval } : {}),
+            ...(ctx.askUser !== undefined ? { askUser: ctx.askUser } : {}),
+          };
+          const result = await childRegistry.execute(
+            call.name,
+            safeJsonParseObject(call.arguments),
+            childCtx,
+          );
+          return {
+            ok: result.ok,
+            output: result.output,
+            ...(result.error !== undefined ? { error: result.error } : {}),
+          };
+        },
+      });
+
+      const runResult = await agent.run(
+        request.prompt,
+        ctx.signal !== undefined ? { signal: ctx.signal } : undefined,
+      );
+      const ok = runResult.stopReason !== "error" && runResult.stopReason !== "cancelled";
+      const modelName = `${resolved.provider}/${resolved.model}`;
+      const data = {
+        role: roleDef.name,
+        model: modelName,
+        stopReason: runResult.stopReason,
+        depth: request.depth,
+      };
+      if (!ok) {
+        this.events.emit({
+          kind: "sub.failed",
+          source: roleDef.name,
+          payload: { ...data, error: `Subtask "${roleDef.name}" stopped (${runResult.stopReason}).` },
+        });
+        return {
+          ok: false,
+          output: runResult.content,
+          error: `Subtask "${roleDef.name}" stopped (${runResult.stopReason}).`,
+          data,
+        };
+      }
+      this.events.emit({
+        kind: "sub.completed",
+        source: roleDef.name,
+        payload: data,
+      });
+      return {
+        ok: true,
+        output: runResult.content,
+        data,
+      };
+    } catch (error) {
+      const msg = errorMessageOf(error);
+      this.events.emit({
+        kind: "sub.failed",
+        source: roleDef.name,
+        payload: { role: roleDef.name, depth: request.depth, error: msg },
+      });
+      return { ok: false, output: "", error: msg };
+    }
+  }
+
   /**
    * Execute a multi-agent swarm workflow using SwarmRoster, SwarmMessageBoard, and SwarmRouter.
    * Denied unless the runtime permission mode allows "orchestrate".
@@ -677,9 +1107,6 @@ export class AgentHarness {
     if (!workflow) {
       throw new Error(`Unknown workflow "${workflowId}".`);
     }
-    const projectInstructions = instructionsText(
-      loadInstructions({ cwd: this.runtime.workspace, env: this.env }),
-    );
 
     const roster = new SwarmRoster(this.runtime.providers);
     const board = new SwarmMessageBoard();
@@ -688,9 +1115,14 @@ export class AgentHarness {
       maxTurns: workflow.maxTurns,
     });
 
-    const unsubscribe = options.onBoardMessage
-      ? board.subscribe(options.onBoardMessage)
-      : undefined;
+    const unsubscribe = board.subscribe((msg) => {
+      this.events.emit({
+        kind: "swarm.message",
+        source: msg.from,
+        payload: { workflowId, message: msg },
+      });
+      options.onBoardMessage?.(msg);
+    });
 
     const roleByName = new Map(workflow.roles.map((role) => [role.name, role]));
     for (const role of workflow.roles) {
@@ -729,15 +1161,15 @@ export class AgentHarness {
             const allowedTools = filterToolsByCapabilities(this.tools, roleDef.capabilities);
             const allowedNames = new Set(allowedTools.map((tool) => tool.name));
             const roleEffort = this.wireForModel(resolved.provider, resolved.model);
-            const rolePromptParts = [projectInstructions, roleDef.systemPrompt].filter(
-              (part) => part.trim().length > 0,
+            const roleSystemPrompt = this.buildSystemPrompt(
+              roleDef.systemPrompt,
+              `${resolved.provider}/${resolved.model}`,
             );
-            const roleSystemPrompt = rolePromptParts.length > 0 ? rolePromptParts.join("\n\n") : undefined;
             const agent = new Agent({
               client: resolved.client,
               model: resolved.model,
               ...(roleSystemPrompt !== undefined ? { systemPrompt: roleSystemPrompt } : {}),
-              tools: allowedTools.map(toToolSpec),
+              tools: toSortedToolSpecs(allowedTools),
               maxTurns: workflow.maxTurns,
               ...(roleEffort !== undefined ? { reasoningEffort: roleEffort } : {}),
               contextWindow: this.contextWindowFor(resolved.provider, resolved.model),
@@ -761,6 +1193,7 @@ export class AgentHarness {
                   workflow: this.runtime.workflow,
                   ...(callSignal ?? signal ? { signal: callSignal ?? signal } : {}),
                   ...(options.requestApproval !== undefined ? { requestApproval: options.requestApproval } : {}),
+                  ...(options.askUser !== undefined ? { askUser: options.askUser } : {}),
                 };
                 const result = await this.tools.execute(
                   call.name,
@@ -834,15 +1267,16 @@ export class AgentHarness {
   /**
    * Dispatch a slash command through the harness CommandRegistry.
    */
-  executeSlashCommand(input: string, sessionId?: string): Promise<CommandResult> {
+  async executeSlashCommand(input: string, sessionId?: string): Promise<CommandResult> {
+    await this.loadPlugins();
     if (sessionId !== undefined) {
       const existing = this.sessions.getMeta(sessionId);
       if (!existing) {
-        return Promise.resolve({
+        return {
           ok: false,
           output: "",
           error: `Session "${sessionId}" not found.`,
-        });
+        };
       }
     }
     return this.commands.execute(input, {
@@ -984,6 +1418,9 @@ export class AgentHarness {
   }
 
   async close(): Promise<void> {
+    await this.swarm.close();
+    this.timers.close();
+    this.wakeups.close();
     if (this.runtime.state() !== "stopped") {
       this.runtime.stop();
     }

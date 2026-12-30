@@ -338,14 +338,17 @@ function projectsFilePath(env: NodeJS.ProcessEnv): string {
   return join(rinRoot(env), "web", "projects.json");
 }
 
-function loadSavedProjects(env: NodeJS.ProcessEnv): ProjectEntry[] {
+function loadSavedProjectsState(env: NodeJS.ProcessEnv): { exists: boolean; projects: ProjectEntry[] } {
+  const filePath = projectsFilePath(env);
+  const exists = existsSync(filePath);
+  if (!exists) return { exists: false, projects: [] };
   let raw: unknown;
   try {
-    raw = readJsonSafe(projectsFilePath(env));
+    raw = readJsonSafe(filePath);
   } catch {
-    return [];
+    return { exists: true, projects: [] };
   }
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw)) return { exists: true, projects: [] };
   const projects: ProjectEntry[] = [];
   const seen = new Set<string>();
   for (const item of raw) {
@@ -359,7 +362,7 @@ function loadSavedProjects(env: NodeJS.ProcessEnv): ProjectEntry[] {
     seen.add(id.toLowerCase());
     projects.push({ id, name, path });
   }
-  return projects;
+  return { exists: true, projects };
 }
 
 function saveProjects(env: NodeJS.ProcessEnv, projects: readonly ProjectEntry[]): void {
@@ -377,11 +380,12 @@ function samePath(a: string, b: string): boolean {
 function buildProjectsResponse(
   workspace: string,
   saved: readonly ProjectEntry[],
+  fileExists: boolean,
 ): ProjectsResponse {
   const canonical = canonicalWorkspace(workspace);
   let currentEntry = saved.find((entry) => samePath(entry.path, canonical));
   const projects = [...saved];
-  if (currentEntry === undefined) {
+  if (currentEntry === undefined && !fileExists) {
     currentEntry = {
       id: workspaceProjectId(canonical),
       name: basename(canonical) || canonical,
@@ -391,14 +395,23 @@ function buildProjectsResponse(
   }
   return {
     projects,
-    current: currentEntry.id,
+    current: currentEntry?.id ?? null,
     workspace: canonical,
-    project: { id: currentEntry.id, name: currentEntry.name },
+    project: currentEntry !== undefined ? { id: currentEntry.id, name: currentEntry.name } : null,
   };
 }
 
 export function projectsResponse(workspace: string, env: NodeJS.ProcessEnv): ProjectsResponse {
-  return buildProjectsResponse(workspace, loadSavedProjects(env));
+  const state = loadSavedProjectsState(env);
+  return buildProjectsResponse(workspace, state.projects, state.exists);
+}
+
+export function findProjectById(
+  workspace: string,
+  env: NodeJS.ProcessEnv,
+  id: string,
+): ProjectEntry | undefined {
+  return projectsResponse(workspace, env).projects.find((entry) => entry.id === id);
 }
 
 export function addProject(
@@ -422,7 +435,8 @@ export function addProject(
     throw new RangeError("path is not a directory.");
   }
   const canonical = canonicalWorkspace(target);
-  const saved = loadSavedProjects(env);
+  const state = loadSavedProjectsState(env);
+  const saved = state.projects;
   const name = rawName !== undefined && rawName.trim().length > 0 ? rawName.trim().slice(0, 200) : basename(canonical) || canonical;
   const existingIndex = saved.findIndex((entry) => samePath(entry.path, canonical));
   let updated: ProjectEntry[];
@@ -431,32 +445,100 @@ export function addProject(
       index === existingIndex ? { ...entry, name } : entry,
     );
   } else {
+    const newEntry: ProjectEntry = {
+      id: `proj-${randomUUID().slice(0, 8)}`,
+      name,
+      path: canonical,
+    };
+    // Preserve the initial workspace entry on first explicit add so users don't lose it unexpectedly.
+    if (!state.exists && !samePath(workspace, canonical)) {
+      const canonicalCurrent = canonicalWorkspace(workspace);
+      updated = [
+        newEntry,
+        {
+          id: workspaceProjectId(canonicalCurrent),
+          name: basename(canonicalCurrent) || canonicalCurrent,
+          path: canonicalCurrent,
+        },
+      ];
+    } else {
+      updated = [newEntry, ...saved];
+    }
+  }
+  saveProjects(env, updated);
+  return buildProjectsResponse(workspace, updated, true);
+}
+
+export function renameProject(
+  workspace: string,
+  env: NodeJS.ProcessEnv,
+  id: string,
+  rawName: string,
+): ProjectsResponse {
+  const trimmed = rawName.trim();
+  if (trimmed.length === 0 || trimmed.length > 200 || trimmed.includes("\0")) {
+    throw new RangeError("name must be between 1 and 200 characters.");
+  }
+  const canonical = canonicalWorkspace(workspace);
+  const state = loadSavedProjectsState(env);
+  const currentResponse = buildProjectsResponse(workspace, state.projects, state.exists);
+  const target = currentResponse.projects.find((entry) => entry.id === id);
+  if (target === undefined) {
+    throw new RangeError("Unknown project.");
+  }
+  if (currentResponse.projects.some((entry) => entry.id !== id && entry.name === trimmed)) {
+    throw new Error(`A workspace named "${trimmed}" already exists.`);
+  }
+  const savedIndex = state.projects.findIndex((entry) => entry.id === id);
+  let updated: ProjectEntry[];
+  if (savedIndex >= 0) {
+    updated = state.projects.map((entry, index) =>
+      index === savedIndex ? { ...entry, name: trimmed } : entry,
+    );
+  } else {
     updated = [
-      ...saved,
-      { id: `proj-${randomUUID().slice(0, 8)}`, name, path: canonical },
+      { id: target.id, name: trimmed, path: canonical },
+      ...state.projects,
     ];
   }
   saveProjects(env, updated);
-  return buildProjectsResponse(workspace, updated);
+  return buildProjectsResponse(workspace, updated, true);
+}
+
+export interface RemoveProjectResult {
+  readonly response: ProjectsResponse;
+  readonly removedWasCurrent: boolean;
+  readonly nextWorkspacePath: string | undefined;
 }
 
 export function removeProject(
   workspace: string,
   env: NodeJS.ProcessEnv,
   id: string,
-): ProjectsResponse {
-  const saved = loadSavedProjects(env);
-  const index = saved.findIndex((entry) => entry.id === id);
+): RemoveProjectResult {
+  const canonical = canonicalWorkspace(workspace);
+  const state = loadSavedProjectsState(env);
+  const index = state.projects.findIndex((entry) => entry.id === id);
   if (index < 0) {
+    if (!state.exists && id === workspaceProjectId(canonical)) {
+      saveProjects(env, []);
+      return {
+        response: buildProjectsResponse(workspace, [], true),
+        removedWasCurrent: true,
+        nextWorkspacePath: undefined,
+      };
+    }
     throw new RangeError("Unknown project.");
   }
-  const entry = saved[index]!;
-  if (samePath(entry.path, workspace)) {
-    throw new Error("Cannot remove the active workspace project. Start Rin Agent in another directory instead.");
-  }
-  const remaining = saved.filter((_, position) => position !== index);
+  const entry = state.projects[index]!;
+  const removedWasCurrent = samePath(entry.path, canonical);
+  const remaining = state.projects.filter((_, position) => position !== index);
   saveProjects(env, remaining);
-  return buildProjectsResponse(workspace, remaining);
+  return {
+    response: buildProjectsResponse(workspace, remaining, true),
+    removedWasCurrent,
+    nextWorkspacePath: removedWasCurrent ? remaining[0]?.path : undefined,
+  };
 }
 
 export function setCurrentProject(
@@ -464,15 +546,13 @@ export function setCurrentProject(
   env: NodeJS.ProcessEnv,
   id: string,
 ): ProjectsResponse {
-  const response = buildProjectsResponse(workspace, loadSavedProjects(env));
+  const state = loadSavedProjectsState(env);
+  const response = buildProjectsResponse(workspace, state.projects, state.exists);
   const target = response.projects.find((entry) => entry.id === id);
   if (target === undefined) {
     throw new RangeError("Unknown project.");
   }
-  if (id !== response.current) {
-    throw new Error("Switching workspaces requires restarting Rin Agent with the target workspace directory. Use \"rin web\" from that project.");
-  }
-  return response;
+  return buildProjectsResponse(target.path, state.projects, state.exists);
 }
 
 export function projectForWorkspace(

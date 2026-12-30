@@ -20,8 +20,9 @@
 - **四种权限模式**：
   - `read-only`（只读）：仅查看文件与状态，禁止写入与命令执行。
   - `agent`（代理，**默认**）：单智能体工作区读写与命令执行。
-  - `orchestrator`（编排）：完整多智能体 Swarm 调度能力。
-  - `autopilot`（自动驾驶）：无人值守持续工作模式（`rin autopilot` / `/mode autopilot`），免人工审批并在同一会话中有界迭代，直至输出 `<promise>TASK_COMPLETE</promise>`。
+  - `orchestrator`（编排）：完整多智能体 Swarm 调度与 `dispatch_task` 子任务派发能力。
+  - `autopilot`（自动驾驶）：无人值守持续工作模式（`rin autopilot` / `/mode autopilot`），免人工审批、支持子蜂群协作并在同一会话中有界迭代，直至输出 `<promise>TASK_COMPLETE</promise>`。
+- **子蜂群预设模式（`@ringko-ai/workflow`）**：内置 `explore`、`architect`、`frontend`、`backend`、`tester`、`orchestrator`、`swarm`、`review` 等专长预设，按角色隔离工具能力边界（如 `explore` / `architect` 严格只读），可通过 `rin workflows` 或 `GET /api/workflows` 查看。
 - **工作流预设**：`request-review`（默认）、`auto`、`turbo`，精细控制文件编辑与命令执行审批策略。
 - **插件系统（`@ringko-ai/plugins`）**：
   - 支持从 `~/.rin/plugins`、`<workspace>/.rin/plugins` 以及 `config.json`（本地 `path` 或 npm `package`）加载插件，兼容 `plugin.json` 与 `.rin-plugin/plugin.json`。
@@ -48,10 +49,20 @@ rin                                      # 启动交互式 TUI（默认）
 rin web                                  # 启动或连接本地 WebUI 后端
 rin run "<提示词>"                        # 非交互式执行单次任务
 rin autopilot --max-iterations 10 "<提示词>"  # 无人值守持续迭代直到任务完成
-rin swarm --mode orchestrator "<提示词>"  # 启动多智能体协同编排
+rin swarm --mode orchestrator --workflow-id orchestrator "<提示词>"  # 启动指定预设多智能体协同编排
+rin workflows                            # 查看内置及插件子蜂群预设
 ```
 
 全局配置与运行状态默认存放在 `~/.rin`（可通过环境变量 `RIN_HOME` 覆盖）。
+
+## 隔离与 Docker 运行
+
+Rin Agent **不内置** OS 级沙箱。如需在 `autopilot` / `orchestrator` 自主开发模式下防止模型误删宿主机文件，建议使用仓库提供的 Docker 镜像挂载目标工作区进行容器级隔离：
+
+```powershell
+docker compose build
+docker compose run --rm rin autopilot "<提示词>"
+```
 
 ## Monorepo 包结构
 

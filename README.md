@@ -20,8 +20,9 @@
 - **Permission Modes**:
   - `read-only` — Inspect files and state only.
   - `agent` — Single-agent workspace read, write, and command execution (default).
-  - `orchestrator` — Full multi-agent swarm orchestration.
-  - `autopilot` — Unattended continuous iteration mode (`rin autopilot` / `/mode autopilot`) with automatic tool approval and bounded loop execution until `<promise>TASK_COMPLETE</promise>`.
+  - `orchestrator` — Full multi-agent swarm orchestration and `dispatch_task` sub-agent delegation.
+  - `autopilot` — Unattended continuous iteration mode (`rin autopilot` / `/mode autopilot`) with automatic tool approval, sub-swarm delegation, and bounded loop execution until `<promise>TASK_COMPLETE</promise>`.
+- **Sub-Swarm Presets (`@ringko-ai/workflow`)**: Built-in specialist workflows and roles (`explore`, `architect`, `frontend`, `backend`, `tester`, `orchestrator`, `swarm`, `review`) inspectable via `rin workflows` or `GET /api/workflows`, with capability-scoped tool isolation per role.
 - **Workflow Presets**: `request-review` (default), `auto`, and `turbo` for fine-grained approval control.
 - **Extensible Plugin System (`@ringko-ai/plugins`)**:
   - Discovers plugins from `~/.rin/plugins`, `<workspace>/.rin/plugins`, `config.json` (`path` or npm `package`), supporting both `plugin.json` and `.rin-plugin/plugin.json`.
@@ -48,10 +49,20 @@ rin                                      # Launch interactive TUI
 rin web                                  # Start / attach WebUI backend
 rin run "<prompt>"                       # Run a single prompt non-interactively
 rin autopilot --max-iterations 10 "<prompt>"  # Run continuously until complete
-rin swarm --mode orchestrator "<prompt>" # Run multi-agent swarm workflow
+rin swarm --mode orchestrator --workflow-id orchestrator "<prompt>" # Run multi-agent swarm preset
+rin workflows                            # List built-in & plugin swarm presets
 ```
 
 Global state and configuration live under `~/.rin` (override via `RIN_HOME`).
+
+## Isolation & Docker
+
+Rin Agent does **not** ship a built-in OS sandbox. For unattended autonomous development (`autopilot` / `orchestrator`), run Rin Agent inside the official Docker container to isolate the host filesystem while mounting only the target workspace:
+
+```powershell
+docker compose build
+docker compose run --rm rin autopilot "<prompt>"
+```
 
 ## Workspace Packages
 

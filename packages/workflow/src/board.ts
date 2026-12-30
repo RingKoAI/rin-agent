@@ -2,8 +2,10 @@ import type { BoardMessage } from "./types.ts";
 
 export const MAX_BOARD_MESSAGES = 500;
 export const MAX_MESSAGE_LENGTH = 32 * 1024;
+export const MAX_BOARD_KIND_LENGTH = 64;
 
 const MENTION_PATTERN = /(?<![A-Za-z0-9._-])@([A-Za-z0-9][A-Za-z0-9_-]{0,23})(?![A-Za-z0-9_-])/g;
+const BOARD_KIND_PATTERN = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${MAX_BOARD_KIND_LENGTH - 1}}$`);
 
 export interface ParsedMentions {
   readonly targets: string[];
@@ -16,6 +18,11 @@ export interface BoardMessageInput {
   readonly depth?: number;
   readonly to?: readonly string[];
   readonly broadcast?: boolean;
+  readonly kind?: string;
+}
+
+export interface BoardMessageSeed extends BoardMessageInput {
+  readonly timestamp?: string;
 }
 
 export type BoardSubscriber = (message: BoardMessage) => void;
@@ -44,59 +51,94 @@ export function parseMentions(content: string): ParsedMentions {
   return { targets, broadcast };
 }
 
+function normalizeKind(kind: string | undefined): string | undefined {
+  if (kind === undefined) return undefined;
+  if (typeof kind !== "string") {
+    throw new RangeError("Board message kind must be a string when provided.");
+  }
+  const trimmed = kind.trim();
+  if (trimmed.length === 0) return undefined;
+  if (!BOARD_KIND_PATTERN.test(trimmed)) {
+    throw new RangeError(
+      `Invalid board message kind "${trimmed}". Expected a short tag (letters, digits, dot, underscore, hyphen).`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Validate board input and construct the immutable message for a sequence number.
+ * Both the in-memory board and the persistent journal share this so mention routing,
+ * size limits, and shape stay identical across backends.
+ */
+export function createBoardMessage(seq: number, seed: BoardMessageSeed): BoardMessage {
+  if (!Number.isInteger(seq) || seq < 1) {
+    throw new RangeError(`Invalid board sequence "${seq}". Expected a positive integer.`);
+  }
+  if (typeof seed.from !== "string" || typeof seed.content !== "string") {
+    throw new TypeError("Board message sender and content must be strings.");
+  }
+  const from = seed.from.trim().toLowerCase();
+  if (from.length === 0) {
+    throw new RangeError("Board message sender must be a non-empty string.");
+  }
+  if (seed.content.trim().length === 0) {
+    throw new RangeError("Board message content must not be empty.");
+  }
+  if (seed.content.length > MAX_MESSAGE_LENGTH) {
+    throw new RangeError(
+      `Board message length ${seed.content.length} exceeds maximum ${MAX_MESSAGE_LENGTH} characters.`,
+    );
+  }
+  const depth = seed.depth ?? 0;
+  if (!Number.isInteger(depth) || depth < 0) {
+    throw new RangeError(`Invalid board message depth "${depth}". Expected a non-negative integer.`);
+  }
+
+  const parsed = parseMentions(seed.content);
+  const mergedTargets: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [...(seed.to ?? []), ...parsed.targets]) {
+    const normalized = candidate.trim().toLowerCase();
+    if (normalized.length === 0) {
+      continue;
+    }
+    if (normalized === "all") {
+      continue;
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      mergedTargets.push(normalized);
+    }
+  }
+
+  const explicitAll = (seed.to ?? []).some((target) => target.trim().toLowerCase() === "all");
+  const broadcast = Boolean(seed.broadcast || parsed.broadcast || explicitAll);
+  const kind = normalizeKind(seed.kind);
+  const timestamp = seed.timestamp ?? new Date().toISOString();
+
+  return Object.freeze({
+    seq,
+    id: `msg-${seq}`,
+    from,
+    to: Object.freeze(mergedTargets),
+    broadcast,
+    content: seed.content,
+    timestamp,
+    depth,
+    ...(kind !== undefined ? { kind } : {}),
+  });
+}
+
 export class SwarmMessageBoard {
   private readonly messages: BoardMessage[] = [];
   private readonly subscribers = new Set<BoardSubscriber>();
   private sequence = 0;
 
   post(input: BoardMessageInput): BoardMessage {
-    const from = input.from.trim().toLowerCase();
-    if (from.length === 0) {
-      throw new RangeError("Board message sender must be a non-empty string.");
-    }
-    if (input.content.trim().length === 0) {
-      throw new RangeError("Board message content must not be empty.");
-    }
-    if (input.content.length > MAX_MESSAGE_LENGTH) {
-      throw new RangeError(
-        `Board message length ${input.content.length} exceeds maximum ${MAX_MESSAGE_LENGTH} characters.`,
-      );
-    }
-    const depth = input.depth ?? 0;
-    if (!Number.isInteger(depth) || depth < 0) {
-      throw new RangeError(`Invalid board message depth "${depth}". Expected a non-negative integer.`);
-    }
-
-    const parsed = parseMentions(input.content);
-    const mergedTargets: string[] = [];
-    const seen = new Set<string>();
-    for (const candidate of [...(input.to ?? []), ...parsed.targets]) {
-      const normalized = candidate.trim().toLowerCase();
-      if (normalized.length === 0) {
-        continue;
-      }
-      if (normalized === "all") {
-        continue;
-      }
-      if (!seen.has(normalized)) {
-        seen.add(normalized);
-        mergedTargets.push(normalized);
-      }
-    }
-
-    const explicitAll = (input.to ?? []).some((target) => target.trim().toLowerCase() === "all");
-    const broadcast = Boolean(input.broadcast || parsed.broadcast || explicitAll);
-
+    // Build before advancing so an invalid post cannot consume a sequence number.
+    const message = createBoardMessage(this.sequence + 1, input);
     this.sequence += 1;
-    const message: BoardMessage = Object.freeze({
-      id: `msg-${this.sequence}`,
-      from,
-      to: Object.freeze(mergedTargets),
-      broadcast,
-      content: input.content,
-      timestamp: new Date().toISOString(),
-      depth,
-    });
 
     this.messages.push(message);
     if (this.messages.length > MAX_BOARD_MESSAGES) {
@@ -110,6 +152,10 @@ export class SwarmMessageBoard {
     }
 
     return message;
+  }
+
+  get head(): number {
+    return this.sequence;
   }
 
   history(limit?: number): BoardMessage[] {

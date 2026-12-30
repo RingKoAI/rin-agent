@@ -4,6 +4,7 @@ import { joinEndpoint, normalizeBaseUrl, providerFetch } from "../http.ts";
 import { parseSseStream } from "../sse.ts";
 import {
   buildBearerAuthHeaders,
+  collectStream,
   isRecord,
   safeJsonParseUnknown,
   type GenerateRequest,
@@ -51,7 +52,12 @@ function parseResponsesUsage(raw: unknown): UsageMetrics | undefined {
   };
 }
 
-function buildResponsesBody(request: GenerateRequest, stream: boolean): Record<string, unknown> {
+function buildResponsesBody(
+  request: GenerateRequest,
+  stream: boolean,
+  preserveReasoningInMessages: boolean,
+  isCodexBackend: boolean,
+): Record<string, unknown> {
   const instructionsParts: string[] = [];
   if (request.systemPrompt !== undefined && request.systemPrompt.length > 0) {
     instructionsParts.push(request.systemPrompt);
@@ -70,6 +76,28 @@ function buildResponsesBody(request: GenerateRequest, stream: boolean): Record<s
       continue;
     }
     if (message.role === "assistant") {
+      if (
+        message.encryptedReasoning !== undefined
+        && message.encryptedReasoning.length > 0
+        && message.reasoningItemId !== undefined
+        && message.reasoningItemId.length > 0
+      ) {
+        input.push({
+          type: "reasoning",
+          id: message.reasoningItemId,
+          encrypted_content: message.encryptedReasoning,
+          summary: [],
+        });
+      } else if (
+        preserveReasoningInMessages
+        && message.reasoningContent !== undefined
+        && message.reasoningContent.length > 0
+      ) {
+        input.push({
+          type: "reasoning",
+          content: [{ type: "reasoning_text", text: message.reasoningContent }],
+        });
+      }
       if (message.content.length > 0) {
         input.push({ type: "message", role: "assistant", content: message.content });
       }
@@ -99,7 +127,10 @@ function buildResponsesBody(request: GenerateRequest, stream: boolean): Record<s
     input,
     stream,
   };
-  if (instructionsParts.length > 0) {
+  if (isCodexBackend) {
+    body["store"] = false;
+    body["instructions"] = instructionsParts.join("\n\n");
+  } else if (instructionsParts.length > 0) {
     body["instructions"] = instructionsParts.join("\n\n");
   }
   if (request.tools !== undefined && request.tools.length > 0) {
@@ -110,10 +141,10 @@ function buildResponsesBody(request: GenerateRequest, stream: boolean): Record<s
       parameters: tool.inputSchema,
     }));
   }
-  if (request.temperature !== undefined) {
+  if (!isCodexBackend && request.temperature !== undefined) {
     body["temperature"] = request.temperature;
   }
-  if (request.maxOutputTokens !== undefined) {
+  if (!isCodexBackend && request.maxOutputTokens !== undefined) {
     body["max_output_tokens"] = request.maxOutputTokens;
   }
   if (request.reasoningEffort !== undefined && request.reasoningEffort.length > 0) {
@@ -140,6 +171,8 @@ function parseResponsesJson(payload: unknown): GenerateResponse {
 
   const textParts: string[] = [];
   const reasoningParts: string[] = [];
+  let reasoningItemId: string | undefined;
+  let encryptedReasoning: string | undefined;
   const toolCalls: ToolCall[] = [];
   const output = Array.isArray(payload["output"]) ? payload["output"] : [];
 
@@ -158,10 +191,27 @@ function parseResponsesJson(payload: unknown): GenerateResponse {
       toolCalls.push(parseResponsesOutputItemToolCall(rawItem));
       continue;
     }
-    if (itemType === "reasoning" && Array.isArray(rawItem["summary"])) {
-      for (const summary of rawItem["summary"]) {
-        if (isRecord(summary) && summary["type"] === "summary_text" && typeof summary["text"] === "string") {
-          reasoningParts.push(summary["text"]);
+    if (itemType === "reasoning") {
+      if (typeof rawItem["id"] === "string" && rawItem["id"].length > 0) {
+        reasoningItemId = rawItem["id"];
+      }
+      if (typeof rawItem["encrypted_content"] === "string" && rawItem["encrypted_content"].length > 0) {
+        encryptedReasoning = rawItem["encrypted_content"];
+      }
+      let extractedFromContent = false;
+      if (Array.isArray(rawItem["content"])) {
+        for (const part of rawItem["content"]) {
+          if (isRecord(part) && part["type"] === "reasoning_text" && typeof part["text"] === "string") {
+            reasoningParts.push(part["text"]);
+            extractedFromContent = true;
+          }
+        }
+      }
+      if (!extractedFromContent && Array.isArray(rawItem["summary"])) {
+        for (const summary of rawItem["summary"]) {
+          if (isRecord(summary) && summary["type"] === "summary_text" && typeof summary["text"] === "string") {
+            reasoningParts.push(summary["text"]);
+          }
         }
       }
     }
@@ -174,6 +224,8 @@ function parseResponsesJson(payload: unknown): GenerateResponse {
   return {
     content: textParts.join(""),
     ...(reasoningContent.length > 0 ? { reasoningContent } : {}),
+    ...(reasoningItemId !== undefined ? { reasoningItemId } : {}),
+    ...(encryptedReasoning !== undefined ? { encryptedReasoning } : {}),
     toolCalls,
     stopReason,
     ...(usage !== undefined ? { usage } : {}),
@@ -184,7 +236,10 @@ function parseResponsesJson(payload: unknown): GenerateResponse {
 export function createResponsesClient(options: OpenAiCompatibleOptions): ProviderClient {
   const provider = options.providerName ?? "custom";
   const baseURL = normalizeBaseUrl(options.baseURL);
+  const preserveReasoning = options.preserveReasoningInMessages === true;
+  const isCodexBackend = options.isCodexBackend === true;
   const endpoint = joinEndpoint(baseURL, "/responses");
+  const modelsEndpoint = joinEndpoint(baseURL, "/models");
 
   const makeHeaders = (accept: string): Record<string, string> => ({
     ...buildBearerAuthHeaders(options.auth, options.extraHeaders),
@@ -192,14 +247,17 @@ export function createResponsesClient(options: OpenAiCompatibleOptions): Provide
     "Accept": accept,
   });
 
-  return {
+  const client: ProviderClient = {
     provider,
 
     async generate(request: GenerateRequest): Promise<GenerateResponse> {
+      if (isCodexBackend) {
+        return collectStream(client.stream(request));
+      }
       const response = await providerFetch(endpoint, {
         method: "POST",
         headers: makeHeaders("application/json"),
-        body: JSON.stringify(buildResponsesBody(request, false)),
+        body: JSON.stringify(buildResponsesBody(request, false, preserveReasoning, isCodexBackend)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
         maxRetries: options.maxRetries,
@@ -212,7 +270,7 @@ export function createResponsesClient(options: OpenAiCompatibleOptions): Provide
       const response = await providerFetch(endpoint, {
         method: "POST",
         headers: makeHeaders("text/event-stream"),
-        body: JSON.stringify(buildResponsesBody(request, true)),
+        body: JSON.stringify(buildResponsesBody(request, true, preserveReasoning, isCodexBackend)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
         maxRetries: options.maxRetries,
@@ -244,6 +302,7 @@ export function createResponsesClient(options: OpenAiCompatibleOptions): Provide
               yield { type: "text_delta", text: payload["delta"] };
             }
             break;
+          case "response.reasoning_text.delta":
           case "response.reasoning_summary_text.delta":
             if (typeof payload["delta"] === "string" && payload["delta"].length > 0) {
               yield { type: "reasoning_delta", text: payload["delta"] };
@@ -292,16 +351,31 @@ export function createResponsesClient(options: OpenAiCompatibleOptions): Provide
             if (item !== undefined && item["type"] === "function_call") {
               hasToolCalls = true;
               yield { type: "tool_call", toolCall: parseResponsesOutputItemToolCall(item) };
+            } else if (item !== undefined && item["type"] === "reasoning") {
+              const itemId = typeof item["id"] === "string" && item["id"].length > 0 ? item["id"] : undefined;
+              const encryptedContent =
+                typeof item["encrypted_content"] === "string" && item["encrypted_content"].length > 0
+                  ? item["encrypted_content"]
+                  : undefined;
+              if (itemId !== undefined || encryptedContent !== undefined) {
+                yield {
+                  type: "reasoning_metadata",
+                  ...(itemId !== undefined ? { itemId } : {}),
+                  ...(encryptedContent !== undefined ? { encryptedContent } : {}),
+                };
+              }
             }
             break;
           }
-          case "response.completed": {
+          case "response.completed":
+          case "response.incomplete": {
             const responseObj = isRecord(payload["response"]) ? payload["response"] : undefined;
             const usage = parseResponsesUsage(responseObj?.["usage"]);
             if (usage !== undefined) {
               yield { type: "usage", usage };
             }
-            const status = responseObj?.["status"] ?? "completed";
+            const fallbackStatus = eventType === "response.incomplete" ? "incomplete" : "completed";
+            const status = responseObj?.["status"] ?? fallbackStatus;
             yield { type: "done", stopReason: mapResponsesStopReason(status, hasToolCalls) };
             doneEmitted = true;
             break;
@@ -319,5 +393,30 @@ export function createResponsesClient(options: OpenAiCompatibleOptions): Provide
         yield { type: "done", stopReason: hasToolCalls ? "tool_calls" : "stop" };
       }
     },
+
+    async listModels(signal?: AbortSignal): Promise<string[]> {
+      const response = await providerFetch(modelsEndpoint, {
+        method: "GET",
+        headers: {
+          ...buildBearerAuthHeaders(options.auth, options.extraHeaders),
+          "Accept": "application/json",
+        },
+        signal,
+        timeoutMs: options.timeoutMs,
+        maxRetries: options.maxRetries,
+      });
+      const payload: unknown = await response.json();
+      if (!isRecord(payload) || !Array.isArray(payload["data"])) {
+        return [];
+      }
+      const models: string[] = [];
+      for (const entry of payload["data"]) {
+        if (isRecord(entry) && typeof entry["id"] === "string" && entry["id"].length > 0) {
+          models.push(entry["id"]);
+        }
+      }
+      return models;
+    },
   };
+  return client;
 }

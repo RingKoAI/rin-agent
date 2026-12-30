@@ -12,6 +12,7 @@ export * from './api/auth';
 export * from './api/providers';
 export * from './api/projects';
 export * from './api/usage';
+export * from './api/swarm';
 
 export interface Access {
   id: string;
@@ -27,6 +28,7 @@ export interface ProviderInfo {
 
 export type AccessMode = 'approval' | 'assist' | 'full'
 export type PermissionPreset = 'read-only' | 'default' | 'full-access'
+export type RuntimeMode = 'read-only' | 'agent' | 'orchestrator' | 'autopilot'
 
 export interface ProjectEntry {
   id: string;
@@ -50,6 +52,7 @@ export interface Info {
   access: Access;
   accessMode: AccessMode;
   permissionPreset?: PermissionPreset | 'custom';
+  runtimeMode?: RuntimeMode;
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
   permission: AccessMode;
   mode: { id: string; label: string; description: string | null };

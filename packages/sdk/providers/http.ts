@@ -14,10 +14,12 @@ const VALID_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
+  /AWS4-HMAC-SHA256\s+Credential=[^\r\n]+/gi,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bsk-[A-Za-z0-9_-]{8,}\b/g,
   /\bAIza[0-9A-Za-z_-]{12,}\b/g,
-  /("(?:api_?key|access_?token|refresh_?token|client_?secret|authorization|x-api-key|x-goog-api-key)"\s*:\s*")[^"]*"/gi,
-  /((?:api_?key|access_?token|refresh_?token|client_?secret)=)[^&\s]+/gi,
+  /("(?:api_?key|access_?token|refresh_?token|client_?secret|secret_?access_?key|session_?token|authorization|x-api-key|x-goog-api-key|x-amz-security-token)"\s*:\s*")[^"]*"/gi,
+  /((?:api_?key|access_?token|refresh_?token|client_?secret|Signature)=)[^&\s]+/gi,
 ];
 
 export interface ProviderFetchInit extends RequestInit {

@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_RESERVE_OUTPUT_TOKENS,
+  PROVIDER_PRESETS,
   createProviderClient,
   type ProviderAuth,
 } from "@ringko-ai/sdk";
@@ -39,8 +40,15 @@ export const SUPPORTED_PROVIDER_TYPES = new Set([
   "google",
   "gemini-oauth",
   "deepseek",
+  "deepseek-responses",
+  "bedrock",
+  "aws-bedrock",
+  "amazon-bedrock",
+  "custom-responses",
+  "responses-compatible",
   "openai-compatible",
   "custom",
+  ...Object.keys(PROVIDER_PRESETS),
 ]);
 
 const ENV_VARS_BY_TYPE: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -67,6 +75,19 @@ export interface ProviderPreset {
 }
 
 export const BUILTIN_PRESETS: readonly ProviderPreset[] = Object.freeze([
+  {
+    id: "deepseek-responses",
+    label: "DeepSeek (Responses API)",
+    type: "deepseek-responses",
+    builtin: true,
+    baseURL: "https://api.deepseek.com",
+    apiKeyEnv: "DEEPSEEK_API_KEY",
+    apiKeyUrl: "https://platform.deepseek.com/api_keys",
+    defaultModels: [
+      { id: "deepseek-flash", name: "DeepSeek Flash" },
+      { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro" },
+    ],
+  },
   {
     id: "deepseek",
     label: "DeepSeek",

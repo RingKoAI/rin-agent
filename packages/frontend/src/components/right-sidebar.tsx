@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowUp, File, Folder, GitBranch, ListChecks, PanelRight, RefreshCw, Terminal } from 'lucide-react'
+import { ArrowUp, File, Folder, GitBranch, ListChecks, Network, PanelRight, RefreshCw, Terminal } from 'lucide-react'
 import { fetchWorkspaceDiff, fetchWorkspaceFile, fetchWorkspaceFiles, type WorkspaceEntry } from '@/api'
 import { useI18n } from '@/i18n'
 import { useApp } from '@/store'
@@ -7,8 +7,9 @@ import { Button } from './ui/button'
 import { TerminalPanel } from './terminal-panel'
 import { TaskPanel } from './task-panel'
 import { JobPanel } from './job-panel'
+import { SwarmPanel } from './swarm-panel'
 
-export type RightSidebarTab = 'files' | 'terminal' | 'tasks' | 'jobs'
+export type RightSidebarTab = 'files' | 'terminal' | 'tasks' | 'jobs' | 'swarm'
 
 export function RightSidebar({
   tab,
@@ -98,51 +99,70 @@ export function RightSidebar({
           onClick={onClose}
         />
       ) : null}
-      <aside className={`${open ? 'flex' : 'hidden'} h-svh w-80 shrink-0 flex-col border-l bg-sidebar text-sidebar-foreground max-md:fixed max-md:inset-y-0 max-md:right-0 max-md:z-40 max-md:w-[min(20rem,85vw)] max-md:shadow-xl`} aria-label={t('rightSidebar.title')}>
-      <header className="flex h-14 shrink-0 items-center gap-1 border-b px-3">
+      <aside
+        className={`${open ? 'flex' : 'hidden'} ${
+          tab === 'swarm'
+            ? 'w-[24rem] max-md:w-[min(24rem,92vw)]'
+            : 'w-80 max-md:w-[min(20rem,85vw)]'
+        } h-svh shrink-0 flex-col border-l bg-sidebar text-sidebar-foreground max-md:fixed max-md:inset-y-0 max-md:right-0 max-md:z-40 max-md:shadow-xl`}
+        aria-label={t('rightSidebar.title')}
+      >
+      <header className="flex h-14 shrink-0 items-center gap-1 border-b px-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <Button
+            variant={tab === 'files' ? 'secondary' : 'ghost'}
+            size="sm"
+            aria-pressed={tab === 'files'}
+            onClick={() => onTabChange('files')}
+          >
+            <Folder />
+            {t('rightSidebar.files')}
+          </Button>
+          <Button
+            variant={tab === 'terminal' ? 'secondary' : 'ghost'}
+            size="sm"
+            aria-pressed={tab === 'terminal'}
+            onClick={() => {
+              setTerminalStarted(true)
+              onTabChange('terminal')
+            }}
+          >
+            <Terminal />
+            {t('rightSidebar.terminal')}
+          </Button>
+          <Button
+            variant={tab === 'tasks' ? 'secondary' : 'ghost'}
+            size="icon-sm"
+            aria-label={t('task.title')}
+            title={t('task.title')}
+            aria-pressed={tab === 'tasks'}
+            onClick={() => onTabChange('tasks')}
+          >
+            <GitBranch />
+          </Button>
+          <Button
+            variant={tab === 'jobs' ? 'secondary' : 'ghost'}
+            size="icon-sm"
+            aria-label={t('job.title')}
+            title={t('job.title')}
+            aria-pressed={tab === 'jobs'}
+            onClick={() => onTabChange('jobs')}
+          >
+            <ListChecks />
+          </Button>
+          <Button
+            variant={tab === 'swarm' ? 'secondary' : 'ghost'}
+            size="icon-sm"
+            aria-label={t('swarm.title')}
+            title={t('swarm.title')}
+            aria-pressed={tab === 'swarm'}
+            onClick={() => onTabChange('swarm')}
+          >
+            <Network />
+          </Button>
+        </div>
         <Button
-          variant={tab === 'files' ? 'secondary' : 'ghost'}
-          size="sm"
-          aria-pressed={tab === 'files'}
-          onClick={() => onTabChange('files')}
-        >
-          <Folder />
-          {t('rightSidebar.files')}
-        </Button>
-        <Button
-          variant={tab === 'terminal' ? 'secondary' : 'ghost'}
-          size="sm"
-          aria-pressed={tab === 'terminal'}
-          onClick={() => {
-            setTerminalStarted(true)
-            onTabChange('terminal')
-          }}
-        >
-          <Terminal />
-          {t('rightSidebar.terminal')}
-        </Button>
-        <Button
-          variant={tab === 'tasks' ? 'secondary' : 'ghost'}
-          size="icon-sm"
-          aria-label={t('task.title')}
-          title={t('task.title')}
-          aria-pressed={tab === 'tasks'}
-          onClick={() => onTabChange('tasks')}
-        >
-          <GitBranch />
-        </Button>
-        <Button
-          variant={tab === 'jobs' ? 'secondary' : 'ghost'}
-          size="icon-sm"
-          aria-label={t('job.title')}
-          title={t('job.title')}
-          aria-pressed={tab === 'jobs'}
-          onClick={() => onTabChange('jobs')}
-        >
-          <ListChecks />
-        </Button>
-        <Button
-          className="ml-auto"
+          className="shrink-0"
           variant="ghost"
           size="icon"
           aria-label={t('rightSidebar.close')}
@@ -236,6 +256,7 @@ export function RightSidebar({
       <div className={tab === 'terminal' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
         <TerminalPanel enabled={terminalStarted} />
       </div>
+      {tab === 'swarm' && open ? <SwarmPanel /> : null}
     </aside>
     </>
   )

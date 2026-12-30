@@ -463,6 +463,15 @@ export class SessionStore {
     }
   }
 
+  /**
+   * Absolute directory for a session. The id is validated exactly as it is for
+   * every other session operation, so callers can safely keep auxiliary state
+   * (for example a native swarm) next to the session events.
+   */
+  directory(id: string): string {
+    return this.sessionDir(id);
+  }
+
   getMeta(id: string): SessionMeta | undefined {
     const raw = readJsonSafe(this.metaPath(id));
     if (raw === undefined) {

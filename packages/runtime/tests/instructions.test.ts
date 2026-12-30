@@ -78,7 +78,7 @@ describe("harness AGENTS.md injection", () => {
     }
   });
 
-  it("sends no system message when no instruction file exists", async () => {
+  it("includes Rin identity and active model in runtime system prompt even without AGENTS.md, and updates on model switch", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -98,7 +98,7 @@ describe("harness AGENTS.md injection", () => {
         name: "local",
         type: "openai-compatible",
         baseURL: `http://127.0.0.1:${server.port}/v1`,
-        models: [{ id: "mock-model" }],
+        models: [{ id: "mock-model" }, { id: "mock-model-v2" }],
       },
     ];
     const harness = createAgentHarness({
@@ -111,8 +111,18 @@ describe("harness AGENTS.md injection", () => {
     });
     try {
       await harness.runPrompt("hello");
-      const messages = bodies[0]?.["messages"] as Array<Record<string, unknown>>;
-      expect(messages.some((message) => message["role"] === "system")).toBe(false);
+      const firstMessages = bodies[0]?.["messages"] as Array<Record<string, unknown>>;
+      const firstSys = String(firstMessages[0]?.["content"] ?? "");
+      expect(firstMessages[0]?.["role"]).toBe("system");
+      expect(firstSys).toContain("You are Rin, the coding agent for Rin Agent.");
+      expect(firstSys).toContain("You are powered by the model local/mock-model.");
+      expect(firstSys).not.toContain("Instructions from:");
+
+      harness.setModel("local/mock-model-v2");
+      await harness.runPrompt("hello again");
+      const secondMessages = bodies[1]?.["messages"] as Array<Record<string, unknown>>;
+      const secondSys = String(secondMessages[0]?.["content"] ?? "");
+      expect(secondSys).toContain("You are powered by the model local/mock-model-v2.");
     } finally {
       await harness.close();
       server.stop(true);

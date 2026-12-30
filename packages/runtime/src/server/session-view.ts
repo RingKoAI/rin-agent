@@ -497,6 +497,7 @@ export interface SnapshotExtras {
   error: string | null;
   usage: RkhSessionUsage | null;
   todos: RkhTodoItem[];
+  questions?: RkhSessionSnapshot["questions"];
   model?: string | null;
 }
 
@@ -519,7 +520,7 @@ export function buildSessionSnapshot(
     events: finalized.events,
     busy: extras.busy,
     approvals: extras.approvals,
-    questions: [],
+    questions: extras.questions ?? [],
     tasks: [],
     todos: extras.todos,
     jobs: [],

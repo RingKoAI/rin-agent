@@ -29,9 +29,11 @@ import {
   type ChatMessage,
   type ToolSpec,
 } from "@ringko-ai/sdk";
-import { replayMessages } from "@ringko-ai/session";
+import { SessionStore, replayMessages } from "@ringko-ai/session";
+import { BUILTIN_ROLE_PRESETS } from "@ringko-ai/workflow";
+import { SWARM_SNAPSHOT_MAX_MESSAGES } from "../swarm/protocol.ts";
 import type { ServerContext } from "./context.ts";
-import { resolveApprovalForContext } from "./context.ts";
+import { resolveApprovalForContext, resolveQuestionForContext } from "./context.ts";
 import {
   WEB_PROTOCOL_VERSION,
   errorMessageOf,
@@ -86,13 +88,14 @@ import {
   addProject,
   createFilesystemDirectory,
   diffWorkspacePath,
+  findProjectById,
   listFilesystemDirectory,
   listWorkspaceDirectory,
   projectsResponse,
   readWorkspaceFileContent,
   receiveUploads,
   removeProject,
-  setCurrentProject,
+  renameProject,
 } from "./workspace.ts";
 import { buildUsageStatistics, parseUsageQuery } from "./usage.ts";
 import { TerminalError } from "./terminals.ts";
@@ -457,6 +460,12 @@ function handleSnapshot(ctx: ServerContext, id: string): Response {
     revision: ctx.sync.revision,
     busy,
     approvals: state !== undefined ? [...state.approvals.values()].map((pending) => pending.approval) : [],
+    questions: state !== undefined
+      ? [...state.questions.values()].map((pending) => ({
+          id: pending.id,
+          input: { questions: pending.input.questions.map((q) => ({ ...q })) },
+        }))
+      : [],
     steering: state !== undefined ? [...state.steering] : [],
     partial: state !== undefined && state.busy ? state.partial : null,
     error: state?.error ?? (busy ? null : ctx.lastRunErrors.get(id) ?? null),
@@ -467,6 +476,45 @@ function handleSnapshot(ctx: ServerContext, id: string): Response {
   return json(snapshot);
 }
 
+function handleSwarmSnapshot(ctx: ServerContext, id: string, url: URL): Response {
+  if (ctx.harness.sessions.getMeta(id) === undefined) {
+    return json({ error: "Unknown session." }, 404);
+  }
+  let messageLimit: number | undefined;
+  let since: number | undefined;
+  const rawMessages = url.searchParams.get("messages");
+  if (rawMessages !== null) {
+    if (!/^[1-9]\d*$/.test(rawMessages)) {
+      return json({ error: `messages must be an integer between 1 and ${SWARM_SNAPSHOT_MAX_MESSAGES}.` }, 400);
+    }
+    const parsed = Number(rawMessages);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > SWARM_SNAPSHOT_MAX_MESSAGES) {
+      return json({ error: `messages must be an integer between 1 and ${SWARM_SNAPSHOT_MAX_MESSAGES}.` }, 400);
+    }
+    messageLimit = parsed;
+  }
+  const rawSince = url.searchParams.get("since");
+  if (rawSince !== null) {
+    if (!/^(?:0|[1-9]\d*)$/.test(rawSince)) {
+      return json({ error: "since must be a non-negative integer." }, 400);
+    }
+    const parsed = Number(rawSince);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      return json({ error: "since must be a non-negative integer." }, 400);
+    }
+    since = parsed;
+  }
+  try {
+    const swarm = ctx.harness.swarm.getSnapshot(id, {
+      ...(messageLimit !== undefined ? { messageLimit } : {}),
+      ...(since !== undefined ? { since } : {}),
+    });
+    return json({ swarm: swarm ?? null });
+  } catch (error) {
+    return json({ error: errorMessageOf(error) }, error instanceof RangeError ? 400 : 500);
+  }
+}
+
 async function handleDeleteSession(ctx: ServerContext, id: string): Promise<Response> {
   if (ctx.activeRuns.has(id)) {
     return json({ error: "Cannot delete a running session." }, 409);
@@ -475,13 +523,16 @@ async function handleDeleteSession(ctx: ServerContext, id: string): Promise<Resp
     return json({ error: "Unknown session." }, 404);
   }
   try {
+    ctx.swarmAutoWake.cancel(id);
+    await ctx.harness.swarm.disposeSwarm(id);
     const deleted = ctx.harness.sessions.delete(id);
     deleteSessionExtras(ctx.env, ctx.harness.runtime.workspace, id);
     ctx.lastRunErrors.delete(id);
     ctx.sync.publish("session", id);
     return json({ ok: true, deleted });
   } catch (error) {
-    return json({ error: errorMessageOf(error) }, 400);
+    const message = errorMessageOf(error);
+    return json({ error: message }, message.includes("still stopping") ? 409 : 400);
   }
 }
 
@@ -690,11 +741,33 @@ async function handleApproval(ctx: ServerContext, request: Request): Promise<Res
 async function handleAsk(ctx: ServerContext, request: Request): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body.ok) return body.response;
-  if (typeof body.data.id !== "string") {
+  const id = body.data.id;
+  if (typeof id !== "string" || id.length === 0) {
     return json({ error: "Question id required." }, 400);
   }
-  void ctx;
-  return json({ error: "No pending question." }, 404);
+  if (body.data.cancel === true) {
+    const resolved = resolveQuestionForContext(ctx, id, null);
+    if (!resolved) return json({ error: "No pending question." }, 404);
+    return json({ ok: true });
+  }
+  const output = body.data.output;
+  if (!isPlainRecord(output) || !Array.isArray(output.answers)) {
+    return json({ error: "Question output with answers array required." }, 400);
+  }
+  const answers = output.answers
+    .filter((entry): entry is Record<string, unknown> => isPlainRecord(entry) && typeof entry.id === "string")
+    .map((entry) => ({
+      id: String(entry.id),
+      selected: Array.isArray(entry.selected)
+        ? entry.selected.filter((item): item is string => typeof item === "string")
+        : [],
+      ...(typeof entry.custom === "string" ? { custom: entry.custom } : {}),
+    }));
+  const resolved = resolveQuestionForContext(ctx, id, { answers });
+  if (!resolved) {
+    return json({ error: "No pending question." }, 404);
+  }
+  return json({ ok: true });
 }
 
 function handlePermissionRules(ctx: ServerContext, url: URL): Response {
@@ -1096,6 +1169,8 @@ export async function handleApiRequest(
     }
     if (!action.includes("/")) {
       if (action === "snapshot" && method === "GET") return handleSnapshot(ctx, id);
+      if (action === "swarm" && method === "GET") return handleSwarmSnapshot(ctx, id, url);
+      if (action === "swarm" && method === "GET") return handleSwarmSnapshot(ctx, id, url);
       if (action === "title" && method === "POST") return await handleRenameSession(ctx, id, request, false);
       if (action === "archive" && method === "POST") return await handleArchiveSession(ctx, id, request);
       if (action === "fork" && method === "POST") return await handleForkSession(ctx, id, request);
@@ -1319,24 +1394,66 @@ export async function handleApiRequest(
     } catch {
       return json({ error: "Invalid project id." }, 400);
     }
-    if (action === "" && method === "DELETE") {
+    if (action === "" && method === "PATCH") {
+      const body = await readJsonBody(request);
+      if (!body.ok) return body.response;
+      const rawName = typeof body.data.name === "string" ? body.data.name : "";
       try {
-        const response = removeProject(ctx.harness.runtime.workspace, ctx.env, id);
+        const response = renameProject(ctx.harness.runtime.workspace, ctx.env, id, rawName);
         ctx.sync.publish("workspace");
         return json(response);
+      } catch (error) {
+        const message = errorMessageOf(error);
+        if (message === "Unknown project.") return json({ error: message }, 404);
+        return json({ error: message }, error instanceof RangeError ? 400 : 409);
+      }
+    }
+    if (action === "" && method === "DELETE") {
+      try {
+        const removed = removeProject(ctx.harness.runtime.workspace, ctx.env, id);
+        if (removed.removedWasCurrent && removed.nextWorkspacePath !== undefined && ctx.activeRuns.size === 0) {
+          try {
+            await ctx.switchWorkspace(removed.nextWorkspacePath);
+          } catch {
+            // Keep current workspace if next path is no longer accessible.
+          }
+        }
+        ctx.sync.publish("workspace");
+        return json(projectsResponse(ctx.harness.runtime.workspace, ctx.env));
       } catch (error) {
         const message = errorMessageOf(error);
         return json({ error: message }, message === "Unknown project." ? 404 : 409);
       }
     }
     if (action === "current" && method === "POST") {
+      const target = findProjectById(ctx.harness.runtime.workspace, ctx.env, id);
+      if (target === undefined) {
+        return json({ error: "Unknown project." }, 404);
+      }
       try {
-        const response = setCurrentProject(ctx.harness.runtime.workspace, ctx.env, id);
-        return json(response);
+        await ctx.switchWorkspace(target.path);
+        return json(projectsResponse(ctx.harness.runtime.workspace, ctx.env));
       } catch (error) {
         const message = errorMessageOf(error);
-        return json({ error: message }, message === "Unknown project." ? 404 : 409);
+        return json({ error: message }, error instanceof RangeError ? 400 : 409);
       }
+    }
+    if (action === "sessions" && method === "GET") {
+      const target = findProjectById(ctx.harness.runtime.workspace, ctx.env, id);
+      if (target === undefined) {
+        return json({ error: "Unknown project." }, 404);
+      }
+      const isActive =
+        (process.platform === "win32"
+          ? target.path.toLowerCase() === ctx.harness.runtime.workspace.toLowerCase()
+          : target.path === ctx.harness.runtime.workspace);
+      const store = isActive
+        ? ctx.harness.sessions
+        : new SessionStore({ workspace: target.path, env: ctx.env });
+      const sessions = store.list({ includeArchived: true });
+      return json(
+        sessions.map((meta) => toRkhSessionMeta(meta, isActive && ctx.activeRuns.has(meta.id))),
+      );
     }
     return json({ error: "Not found." }, 404);
   }
@@ -1439,7 +1556,8 @@ export async function handleApiRequest(
 
   if (pathname === "/api/skills" || pathname.startsWith("/api/skills/")) {
     if (method === "GET" && pathname === "/api/skills") {
-      return json([]);
+      await ctx.harness.loadPlugins();
+      return json(ctx.harness.skills.list());
     }
     return json({ error: `Skill management is not available in this Rin Agent backend. ${STATIC_UNAVAILABLE}` }, 501);
   }
@@ -1455,6 +1573,17 @@ export async function handleApiRequest(
       });
     }
     return json({ error: `Plugin management is not available in this Rin Agent backend. ${STATIC_UNAVAILABLE}` }, 501);
+  }
+
+  if (pathname === "/api/workflows" || pathname.startsWith("/api/workflows/")) {
+    if (method === "GET" && pathname === "/api/workflows") {
+      await ctx.harness.loadPlugins();
+      return json({
+        workflows: ctx.harness.workflows.list(),
+        roles: Object.values(BUILTIN_ROLE_PRESETS),
+      });
+    }
+    return json({ error: `Workflow mutation is not available in this Rin Agent backend. ${STATIC_UNAVAILABLE}` }, 501);
   }
 
   return json({ error: "Not found." }, 404);

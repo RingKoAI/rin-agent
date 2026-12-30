@@ -28,6 +28,8 @@ export interface ToolExecutionResult {
   readonly ok: boolean;
   readonly output: string;
   readonly error?: string;
+  /** Terminate the agent turn after recording this result instead of asking the model again. */
+  readonly stop?: boolean;
 }
 
 export type ToolExecutor = (
@@ -48,7 +50,7 @@ export type AgentEvent =
     }
   | { readonly type: "usage"; readonly usage: UsageMetrics }
   | { readonly type: "compaction"; readonly summary: string }
-  | { readonly type: "turn_end"; readonly turn: number; readonly stopReason: StopReason }
+  | { readonly type: "turn_end"; readonly turn: number; readonly stopReason: AgentStopReason }
   | { readonly type: "error"; readonly message: string };
 
 export interface CompactionRecord {
@@ -87,7 +89,7 @@ export interface AgentOptions {
   readonly initialMessages?: readonly ChatMessage[];
 }
 
-export type AgentStopReason = StopReason | "max_turns" | "doom_loop" | "cancelled";
+export type AgentStopReason = StopReason | "max_turns" | "doom_loop" | "cancelled" | "tool_stop";
 
 export interface AgentRunResult {
   readonly content: string;
@@ -421,10 +423,15 @@ export class Agent {
 
       const textParts: string[] = [];
       const reasoningParts: string[] = [];
+      const signatureParts: string[] = [];
+      const redactedReasoning: string[] = [];
+      let reasoningItemId: string | undefined;
+      let encryptedReasoning: string | undefined;
       const deltas = new Map<number, ToolCallAccumulator>();
       const completedById = new Map<string, ToolCall>();
       const completedOrder: ToolCall[] = [];
       let stopReason: StopReason = "unknown";
+      let stopAfterTools = false;
 
       try {
         const providerStream: AsyncGenerator<StreamEvent> = this.client.stream(request);
@@ -448,6 +455,20 @@ export class Agent {
             case "reasoning_delta":
               reasoningParts.push(event.text);
               yield await this.notifyEvent({ type: "reasoning_delta", text: event.text });
+              break;
+            case "reasoning_signature":
+              signatureParts.push(event.signature);
+              break;
+            case "redacted_reasoning":
+              if (event.data.length > 0) redactedReasoning.push(event.data);
+              break;
+            case "reasoning_metadata":
+              if (event.itemId !== undefined && event.itemId.length > 0) {
+                reasoningItemId = event.itemId;
+              }
+              if (event.encryptedContent !== undefined && event.encryptedContent.length > 0) {
+                encryptedReasoning = event.encryptedContent;
+              }
               break;
             case "tool_call_delta": {
               const existing = deltas.get(event.index) ?? { id: "", name: "", arguments: "" };
@@ -495,13 +516,21 @@ export class Agent {
       turnsCompleted = turn;
       lastContent = textParts.join("");
       lastReasoning = reasoningParts.join("");
+      const reasoningSignature = signatureParts.join("");
+      const reasoningFields = {
+        ...(lastReasoning.length > 0 ? { reasoningContent: lastReasoning } : {}),
+        ...(reasoningSignature.length > 0 ? { reasoningSignature } : {}),
+        ...(redactedReasoning.length > 0 ? { redactedReasoning } : {}),
+        ...(reasoningItemId !== undefined ? { reasoningItemId } : {}),
+        ...(encryptedReasoning !== undefined ? { encryptedReasoning } : {}),
+      };
       const toolCalls = finalizeToolCalls(deltas, completedById, completedOrder, turn);
 
       if (toolCalls.length === 0) {
         await this.recordMessage({
           role: "assistant",
           content: lastContent,
-          ...(lastReasoning.length > 0 ? { reasoningContent: lastReasoning } : {}),
+          ...reasoningFields,
         });
         yield await this.notifyEvent({ type: "turn_end", turn, stopReason });
         return buildResult(lastContent, lastReasoning, turnsCompleted, stopReason, this.history, usageTotal);
@@ -510,7 +539,7 @@ export class Agent {
       await this.recordMessage({
         role: "assistant",
         content: lastContent,
-        ...(lastReasoning.length > 0 ? { reasoningContent: lastReasoning } : {}),
+        ...reasoningFields,
         toolCalls,
       });
 
@@ -563,6 +592,10 @@ export class Agent {
           result,
         });
 
+        if (result.stop === true) {
+          stopAfterTools = true;
+        }
+
         await this.recordMessage({
           role: "tool",
           content: formatToolMessageContent(result),
@@ -595,6 +628,11 @@ export class Agent {
           lastFailedCallKey = undefined;
           consecutiveFailures = 0;
         }
+      }
+
+      if (stopAfterTools) {
+        yield await this.notifyEvent({ type: "turn_end", turn, stopReason: "tool_stop" });
+        return buildResult(lastContent, lastReasoning, turnsCompleted, "tool_stop", this.history, usageTotal);
       }
 
       yield await this.notifyEvent({ type: "turn_end", turn, stopReason });

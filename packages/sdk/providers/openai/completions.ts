@@ -19,5 +19,7 @@ export function createOpenAiCompletionsClient(options: OpenAiClientOptions): Pro
     ...options,
     providerName: options.providerName ?? "openai",
     baseURL: options.baseURL ?? DEFAULT_OPENAI_BASE_URL,
+    useMaxCompletionTokensForReasoning: options.useMaxCompletionTokensForReasoning ?? true,
+    omitTemperatureForReasoning: options.omitTemperatureForReasoning ?? true,
   });
 }

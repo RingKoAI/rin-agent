@@ -237,6 +237,8 @@ importers:
 
   packages/desktop: {}
 
+  packages/event: {}
+
   packages/frontend:
     dependencies:
       '@fontsource-variable/geist':
@@ -369,6 +371,9 @@ importers:
       '@ringko-ai/configs':
         specifier: workspace:*
         version: link:../configs
+      '@ringko-ai/event':
+        specifier: workspace:*
+        version: link:../event
       '@ringko-ai/i18n':
         specifier: workspace:*
         version: link:../i18n

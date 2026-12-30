@@ -67,11 +67,13 @@ function buildGeminiHeaders(
     }
     // Always transmit API keys via header instead of URL query parameters.
     headers["x-goog-api-key"] = auth.apiKey;
-  } else {
+  } else if (auth.type === "oauth") {
     if (auth.accessToken.length === 0) {
       throw new RangeError("Gemini OAuth access token must not be empty.");
     }
     headers["Authorization"] = `Bearer ${auth.accessToken}`;
+  } else {
+    throw new RangeError(`Gemini does not support authentication type "${auth.type}".`);
   }
   return headers;
 }
@@ -85,13 +87,53 @@ function encodeGeminiModel(model: string): string {
   return encodeURIComponent(normalized);
 }
 
+const GEMINI_THINKING_BUDGETS: Readonly<Record<string, number>> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 16_384,
+  xhigh: 24_576,
+  max: 32_768,
+};
+
+function buildGeminiThinkingConfig(effort: string | undefined): Record<string, unknown> | undefined {
+  if (effort === undefined) return undefined;
+  const normalized = effort.trim().toLowerCase();
+  if (normalized.length === 0) return undefined;
+  if (normalized === "off" || normalized === "none") {
+    return { thinkingBudget: 0, includeThoughts: false };
+  }
+  if (/^\d+$/.test(normalized)) {
+    const budget = Number.parseInt(normalized, 10);
+    return { thinkingBudget: budget, includeThoughts: budget > 0 };
+  }
+  const budget = GEMINI_THINKING_BUDGETS[normalized];
+  if (budget !== undefined) {
+    return { thinkingBudget: budget, includeThoughts: true };
+  }
+  return { includeThoughts: true };
+}
+
+function pushGeminiUserParts(
+  contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }>,
+  parts: readonly Record<string, unknown>[],
+): void {
+  if (parts.length === 0) return;
+  const prev = contents[contents.length - 1];
+  if (prev !== undefined && prev.role === "user") {
+    prev.parts.push(...parts);
+  } else {
+    contents.push({ role: "user", parts: [...parts] });
+  }
+}
+
 function buildGeminiBody(request: GenerateRequest): Record<string, unknown> {
   const systemParts: string[] = [];
   if (request.systemPrompt !== undefined && request.systemPrompt.length > 0) {
     systemParts.push(request.systemPrompt);
   }
 
-  const contents: Record<string, unknown>[] = [];
+  const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
   for (const message of request.messages) {
     if (message.role === "system") {
       if (message.content.length > 0) {
@@ -100,7 +142,7 @@ function buildGeminiBody(request: GenerateRequest): Record<string, unknown> {
       continue;
     }
     if (message.role === "user") {
-      contents.push({ role: "user", parts: [{ text: message.content }] });
+      pushGeminiUserParts(contents, [{ text: message.content }]);
       continue;
     }
     if (message.role === "assistant") {
@@ -110,30 +152,37 @@ function buildGeminiBody(request: GenerateRequest): Record<string, unknown> {
       }
       if (message.toolCalls !== undefined) {
         for (const call of message.toolCalls) {
-          parts.push({
+          const part: Record<string, unknown> = {
             functionCall: {
+              ...(call.id.length > 0 ? { id: call.id } : {}),
               name: call.name,
               args: safeJsonParseObject(call.arguments),
             },
-          });
+          };
+          if (call.thoughtSignature !== undefined && call.thoughtSignature.length > 0) {
+            part["thoughtSignature"] = call.thoughtSignature;
+          }
+          parts.push(part);
         }
       }
-      contents.push({ role: "model", parts });
+      if (parts.length > 0) {
+        contents.push({ role: "model", parts });
+      }
       continue;
     }
     if (message.role === "tool") {
       const functionName = message.toolName ?? message.toolCallId ?? "tool";
-      contents.push({
-        role: "user",
-        parts: [
-          {
-            functionResponse: {
-              name: functionName,
-              response: { content: message.content },
-            },
+      pushGeminiUserParts(contents, [
+        {
+          functionResponse: {
+            ...(message.toolCallId !== undefined && message.toolCallId.length > 0
+              ? { id: message.toolCallId }
+              : {}),
+            name: functionName,
+            response: { content: message.content },
           },
-        ],
-      });
+        },
+      ]);
     }
   }
 
@@ -161,6 +210,10 @@ function buildGeminiBody(request: GenerateRequest): Record<string, unknown> {
   }
   if (request.maxOutputTokens !== undefined) {
     generationConfig["maxOutputTokens"] = request.maxOutputTokens;
+  }
+  const thinkingConfig = buildGeminiThinkingConfig(request.reasoningEffort);
+  if (thinkingConfig !== undefined) {
+    generationConfig["thinkingConfig"] = thinkingConfig;
   }
   if (Object.keys(generationConfig).length > 0) {
     body["generationConfig"] = generationConfig;
@@ -227,10 +280,15 @@ function parseGeminiChunk(payload: unknown, nextCallId: () => string): ParsedGem
       const id = typeof fnCall["id"] === "string" && fnCall["id"].length > 0 ? fnCall["id"] : nextCallId();
       const name = typeof fnCall["name"] === "string" ? fnCall["name"] : "";
       const args = isRecord(fnCall["args"]) ? fnCall["args"] : {};
+      const thoughtSignature =
+        typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0
+          ? part["thoughtSignature"]
+          : undefined;
       toolCalls.push({
         id,
         name,
         arguments: JSON.stringify(args),
+        ...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
       });
     }
   }

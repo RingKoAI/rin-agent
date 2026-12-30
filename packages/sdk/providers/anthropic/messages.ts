@@ -20,6 +20,7 @@ import {
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
 export const ANTHROPIC_API_VERSION = "2023-06-01";
 export const ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20";
+export const ANTHROPIC_INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
 
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 
@@ -67,10 +68,28 @@ function mapAnthropicStopReason(raw: unknown): StopReason {
   }
 }
 
+function appendAnthropicBeta(headers: Record<string, string>, beta: string): void {
+  const existing = headers["anthropic-beta"];
+  if (existing === undefined || existing.length === 0) {
+    headers["anthropic-beta"] = beta;
+    return;
+  }
+  if (!existing.split(",").map((item) => item.trim()).includes(beta)) {
+    headers["anthropic-beta"] = `${existing},${beta}`;
+  }
+}
+
+function isAnthropicThinkingEnabled(effort: ReasoningEffort | undefined): boolean {
+  if (effort === undefined) return false;
+  const normalized = effort.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "off" && normalized !== "none";
+}
+
 function buildAnthropicHeaders(
   auth: ProviderAuth,
   accept: string,
   extraHeaders?: Readonly<Record<string, string>>,
+  interleavedThinking = false,
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   if (extraHeaders !== undefined) {
@@ -87,19 +106,32 @@ function buildAnthropicHeaders(
       throw new RangeError("Anthropic API key must not be empty.");
     }
     headers["x-api-key"] = auth.apiKey;
-  } else {
+  } else if (auth.type === "oauth") {
     if (auth.accessToken.length === 0) {
       throw new RangeError("Anthropic OAuth access token must not be empty.");
     }
     headers["Authorization"] = `Bearer ${auth.accessToken}`;
-    const existingBeta = headers["anthropic-beta"];
-    if (existingBeta === undefined || existingBeta.length === 0) {
-      headers["anthropic-beta"] = ANTHROPIC_OAUTH_BETA;
-    } else if (!existingBeta.split(",").map((item) => item.trim()).includes(ANTHROPIC_OAUTH_BETA)) {
-      headers["anthropic-beta"] = `${existingBeta},${ANTHROPIC_OAUTH_BETA}`;
-    }
+    appendAnthropicBeta(headers, ANTHROPIC_OAUTH_BETA);
+  } else {
+    throw new RangeError(`Anthropic does not support authentication type "${auth.type}".`);
+  }
+  if (interleavedThinking) {
+    appendAnthropicBeta(headers, ANTHROPIC_INTERLEAVED_THINKING_BETA);
   }
   return headers;
+}
+
+function pushUserBlocks(
+  messages: Array<{ role: "user" | "assistant"; content: Record<string, unknown>[] }>,
+  blocks: readonly Record<string, unknown>[],
+): void {
+  if (blocks.length === 0) return;
+  const prev = messages[messages.length - 1];
+  if (prev !== undefined && prev.role === "user") {
+    prev.content.push(...blocks);
+  } else {
+    messages.push({ role: "user", content: [...blocks] });
+  }
 }
 
 function buildAnthropicBody(
@@ -112,7 +144,7 @@ function buildAnthropicBody(
     systemParts.push(request.systemPrompt);
   }
 
-  const messages: Record<string, unknown>[] = [];
+  const messages: Array<{ role: "user" | "assistant"; content: Record<string, unknown>[] }> = [];
   for (const message of request.messages) {
     if (message.role === "system") {
       if (message.content.length > 0) {
@@ -121,24 +153,40 @@ function buildAnthropicBody(
       continue;
     }
     if (message.role === "user") {
-      messages.push({ role: "user", content: message.content });
+      pushUserBlocks(messages, [{ type: "text", text: message.content }]);
       continue;
     }
     if (message.role === "tool") {
-      messages.push({
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            tool_use_id: message.toolCallId ?? "",
-            content: message.content,
-          },
-        ],
-      });
+      pushUserBlocks(messages, [
+        {
+          type: "tool_result",
+          tool_use_id: message.toolCallId ?? "",
+          content: message.content,
+        },
+      ]);
       continue;
     }
     if (message.role === "assistant") {
       const blocks: Record<string, unknown>[] = [];
+      if (
+        message.reasoningContent !== undefined
+        && message.reasoningContent.length > 0
+        && message.reasoningSignature !== undefined
+        && message.reasoningSignature.length > 0
+      ) {
+        blocks.push({
+          type: "thinking",
+          thinking: message.reasoningContent,
+          signature: message.reasoningSignature,
+        });
+      }
+      if (message.redactedReasoning !== undefined) {
+        for (const data of message.redactedReasoning) {
+          if (data.length > 0) {
+            blocks.push({ type: "redacted_thinking", data });
+          }
+        }
+      }
       if (message.content.length > 0) {
         blocks.push({ type: "text", text: message.content });
       }
@@ -152,10 +200,18 @@ function buildAnthropicBody(
           });
         }
       }
-      messages.push({
-        role: "assistant",
-        content: blocks.length > 0 ? blocks : "",
-      });
+      if (blocks.length > 0) {
+        messages.push({ role: "assistant", content: blocks });
+      }
+    }
+  }
+
+  // Place a history cache breakpoint on the penultimate message so multi-turn tool loops hit KV cache.
+  if (messages.length >= 2) {
+    const targetMsg = messages[messages.length - 2];
+    const lastBlock = targetMsg?.content[targetMsg.content.length - 1];
+    if (lastBlock !== undefined && lastBlock["type"] !== "thinking" && lastBlock["type"] !== "redacted_thinking") {
+      lastBlock["cache_control"] = { type: "ephemeral" };
     }
   }
 
@@ -166,10 +222,7 @@ function buildAnthropicBody(
     stream,
   };
 
-  const thinkingEnabled =
-    request.reasoningEffort !== undefined &&
-    request.reasoningEffort.length > 0 &&
-    request.reasoningEffort.trim().toLowerCase() !== "off";
+  const thinkingEnabled = isAnthropicThinkingEnabled(request.reasoningEffort);
   if (thinkingEnabled && request.reasoningEffort !== undefined) {
     const budgetTokens = anthropicThinkingBudget(request.reasoningEffort);
     if (maxTokens <= budgetTokens) {
@@ -183,13 +236,21 @@ function buildAnthropicBody(
   body["max_tokens"] = maxTokens;
 
   if (systemParts.length > 0) {
-    body["system"] = systemParts.join("\n\n");
+    body["system"] = [
+      {
+        type: "text",
+        text: systemParts.join("\n\n"),
+        cache_control: { type: "ephemeral" },
+      },
+    ];
   }
   if (request.tools !== undefined && request.tools.length > 0) {
-    body["tools"] = request.tools.map((tool) => ({
+    const lastIndex = request.tools.length - 1;
+    body["tools"] = request.tools.map((tool, index) => ({
       name: tool.name,
       description: tool.description,
       input_schema: tool.inputSchema,
+      ...(index === lastIndex ? { cache_control: { type: "ephemeral" } } : {}),
     }));
   }
   if (request.temperature !== undefined && !thinkingEnabled) {
@@ -213,10 +274,15 @@ function mergeAnthropicUsage(
     typeof raw["cache_read_input_tokens"] === "number"
       ? raw["cache_read_input_tokens"]
       : current?.cachedInputTokens;
+  const cacheCreationInputTokens =
+    typeof raw["cache_creation_input_tokens"] === "number"
+      ? raw["cache_creation_input_tokens"]
+      : current?.cacheCreationInputTokens;
   return {
     inputTokens,
     outputTokens,
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
   };
 }
 
@@ -227,6 +293,8 @@ function parseAnthropicResponse(payload: unknown): GenerateResponse {
 
   const textParts: string[] = [];
   const reasoningParts: string[] = [];
+  const signatureParts: string[] = [];
+  const redactedReasoning: string[] = [];
   const toolCalls: ToolCall[] = [];
   const contentBlocks = Array.isArray(payload["content"]) ? payload["content"] : [];
 
@@ -237,8 +305,17 @@ function parseAnthropicResponse(payload: unknown): GenerateResponse {
       textParts.push(block["text"]);
       continue;
     }
-    if (blockType === "thinking" && typeof block["thinking"] === "string") {
-      reasoningParts.push(block["thinking"]);
+    if (blockType === "thinking") {
+      if (typeof block["thinking"] === "string") {
+        reasoningParts.push(block["thinking"]);
+      }
+      if (typeof block["signature"] === "string" && block["signature"].length > 0) {
+        signatureParts.push(block["signature"]);
+      }
+      continue;
+    }
+    if (blockType === "redacted_thinking" && typeof block["data"] === "string" && block["data"].length > 0) {
+      redactedReasoning.push(block["data"]);
       continue;
     }
     if (blockType === "tool_use") {
@@ -251,6 +328,7 @@ function parseAnthropicResponse(payload: unknown): GenerateResponse {
   }
 
   const reasoningContent = reasoningParts.join("");
+  const reasoningSignature = signatureParts.join("");
   const usage = mergeAnthropicUsage(undefined, payload["usage"]);
   let stopReason = mapAnthropicStopReason(payload["stop_reason"]);
   if (stopReason === "unknown" && toolCalls.length > 0) {
@@ -260,6 +338,8 @@ function parseAnthropicResponse(payload: unknown): GenerateResponse {
   return {
     content: textParts.join(""),
     ...(reasoningContent.length > 0 ? { reasoningContent } : {}),
+    ...(reasoningSignature.length > 0 ? { reasoningSignature } : {}),
+    ...(redactedReasoning.length > 0 ? { redactedReasoning } : {}),
     toolCalls,
     stopReason,
     ...(usage !== undefined ? { usage } : {}),
@@ -273,13 +353,23 @@ export function createAnthropicClient(options: AnthropicClientOptions): Provider
   const defaultMaxTokens = options.defaultMaxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
   const endpoint = joinEndpoint(baseURL, "/messages");
 
+  const needsInterleavedBeta = (request: GenerateRequest): boolean =>
+    isAnthropicThinkingEnabled(request.reasoningEffort)
+    && request.tools !== undefined
+    && request.tools.length > 0;
+
   return {
     provider,
 
     async generate(request: GenerateRequest): Promise<GenerateResponse> {
       const response = await providerFetch(endpoint, {
         method: "POST",
-        headers: buildAnthropicHeaders(options.auth, "application/json", options.extraHeaders),
+        headers: buildAnthropicHeaders(
+          options.auth,
+          "application/json",
+          options.extraHeaders,
+          needsInterleavedBeta(request),
+        ),
         body: JSON.stringify(buildAnthropicBody(request, false, defaultMaxTokens)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
@@ -292,7 +382,12 @@ export function createAnthropicClient(options: AnthropicClientOptions): Provider
     async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent> {
       const response = await providerFetch(endpoint, {
         method: "POST",
-        headers: buildAnthropicHeaders(options.auth, "text/event-stream", options.extraHeaders),
+        headers: buildAnthropicHeaders(
+          options.auth,
+          "text/event-stream",
+          options.extraHeaders,
+          needsInterleavedBeta(request),
+        ),
         body: JSON.stringify(buildAnthropicBody(request, true, defaultMaxTokens)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
@@ -344,6 +439,12 @@ export function createAnthropicClient(options: AnthropicClientOptions): Provider
               && block["thinking"].length > 0
             ) {
               yield { type: "reasoning_delta", text: block["thinking"] };
+            } else if (
+              block["type"] === "redacted_thinking"
+              && typeof block["data"] === "string"
+              && block["data"].length > 0
+            ) {
+              yield { type: "redacted_reasoning", data: block["data"] };
             }
             break;
           }
@@ -359,6 +460,12 @@ export function createAnthropicClient(options: AnthropicClientOptions): Provider
               && delta["thinking"].length > 0
             ) {
               yield { type: "reasoning_delta", text: delta["thinking"] };
+            } else if (
+              delta["type"] === "signature_delta"
+              && typeof delta["signature"] === "string"
+              && delta["signature"].length > 0
+            ) {
+              yield { type: "reasoning_signature", signature: delta["signature"] };
             } else if (
               delta["type"] === "input_json_delta"
               && typeof delta["partial_json"] === "string"

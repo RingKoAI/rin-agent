@@ -64,17 +64,18 @@ export function DirectoryBrowser({ open, onOpen, onClose }: DirectoryBrowserProp
 
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) onClose() }}>
-      <DialogContent className="flex h-[500px] w-[680px] max-w-[95vw] flex-col gap-0 p-0">
-        <DialogHeader className="border-b px-4 py-3">
+      <DialogContent className="flex h-[500px] max-h-[85vh] w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[680px]">
+        <DialogHeader className="shrink-0 border-b px-4 py-3">
           <DialogTitle className="text-sm">{t('browser.title')}</DialogTitle>
         </DialogHeader>
 
-        <div className="flex items-center gap-1 border-b px-2 py-2">
+        <div className="flex shrink-0 items-center gap-1 border-b px-2 py-2">
           <Button
             variant="ghost"
             size="icon"
             className="size-7 shrink-0"
             title={t('browser.up')}
+            aria-label={t('browser.up')}
             onClick={() => {
               const parent = listing?.crumbs.at(-2)?.path
               if (parent) navigate(parent)
@@ -120,6 +121,7 @@ export function DirectoryBrowser({ open, onOpen, onClose }: DirectoryBrowserProp
             size="icon"
             className="size-7 shrink-0"
             title={t('browser.editPath')}
+            aria-label={t('browser.editPath')}
             onClick={() => {
               setDraft(listing?.path ?? '')
               setEditing((value) => !value)
@@ -129,7 +131,7 @@ export function DirectoryBrowser({ open, onOpen, onClose }: DirectoryBrowserProp
           </Button>
         </div>
 
-        <ScrollArea className="flex-1">
+        <ScrollArea className="min-h-0 flex-1 overflow-hidden">
           <div className="p-2">
             {loading ? (
               <p className="px-2 py-4 text-xs text-muted-foreground">{t('browser.loading')}</p>
@@ -157,7 +159,7 @@ export function DirectoryBrowser({ open, onOpen, onClose }: DirectoryBrowserProp
         </ScrollArea>
 
         {folder !== null ? (
-          <div className="flex items-center gap-2 border-t px-3 py-2">
+          <div className="flex shrink-0 items-center gap-2 border-t px-3 py-2">
             <Input
               value={folder}
               onChange={(event) => setFolder(event.target.value)}
@@ -175,7 +177,7 @@ export function DirectoryBrowser({ open, onOpen, onClose }: DirectoryBrowserProp
           </div>
         ) : null}
 
-        <DialogFooter className="flex-row items-center gap-2 border-t px-3 py-3 sm:justify-between">
+        <DialogFooter className="mx-0 mb-0 shrink-0 flex-row flex-wrap items-center gap-2 border-t px-3 py-3 sm:justify-between">
           <div className="flex items-center gap-2">
             <Button variant="outline" size="sm" disabled={!listing} onClick={() => setFolder('')}>
               <FolderPlus data-icon="inline-start" />

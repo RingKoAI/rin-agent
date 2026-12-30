@@ -24,6 +24,9 @@ export interface OpenAiCompatibleOptions {
   readonly timeoutMs?: number;
   readonly maxRetries?: number;
   readonly preserveReasoningInMessages?: boolean;
+  readonly useMaxCompletionTokensForReasoning?: boolean;
+  readonly omitTemperatureForReasoning?: boolean;
+  readonly isCodexBackend?: boolean;
 }
 
 function mapChatStopReason(raw: unknown): StopReason {
@@ -90,7 +93,11 @@ function serializeChatMessages(
           ? null
           : message.content,
       };
-      if (preserveReasoningInMessages && message.reasoningContent !== undefined) {
+      if (
+        preserveReasoningInMessages
+        && message.reasoningContent !== undefined
+        && message.reasoningContent.length > 0
+      ) {
         entry["reasoning_content"] = message.reasoningContent;
       }
       if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
@@ -128,11 +135,15 @@ function serializeChatMessages(
 function buildChatBody(
   request: GenerateRequest,
   stream: boolean,
-  preserveReasoningInMessages: boolean,
+  options: {
+    readonly preserveReasoningInMessages: boolean;
+    readonly useMaxCompletionTokensForReasoning: boolean;
+    readonly omitTemperatureForReasoning: boolean;
+  },
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: request.model,
-    messages: serializeChatMessages(request, preserveReasoningInMessages),
+    messages: serializeChatMessages(request, options.preserveReasoningInMessages),
     stream,
   };
   if (stream) {
@@ -148,13 +159,21 @@ function buildChatBody(
       },
     }));
   }
-  if (request.temperature !== undefined) {
+  const hasReasoningEffort =
+    request.reasoningEffort !== undefined && request.reasoningEffort.trim().length > 0;
+  const reasoningActive =
+    hasReasoningEffort && request.reasoningEffort!.trim().toLowerCase() !== "off";
+  if (request.temperature !== undefined && !(options.omitTemperatureForReasoning && reasoningActive)) {
     body["temperature"] = request.temperature;
   }
   if (request.maxOutputTokens !== undefined) {
-    body["max_tokens"] = request.maxOutputTokens;
+    if (options.useMaxCompletionTokensForReasoning && reasoningActive) {
+      body["max_completion_tokens"] = request.maxOutputTokens;
+    } else {
+      body["max_tokens"] = request.maxOutputTokens;
+    }
   }
-  if (request.reasoningEffort !== undefined && request.reasoningEffort.length > 0) {
+  if (hasReasoningEffort) {
     // The configured model/profile maps local levels to the endpoint's own
     // spelling (DSH-style reasoningEfforts), so the transport forwards it verbatim.
     body["reasoning_effort"] = request.reasoningEffort;
@@ -188,10 +207,13 @@ function parseChatCompletionResponse(payload: unknown): GenerateResponse {
   const message = firstChoice && isRecord(firstChoice["message"]) ? firstChoice["message"] : undefined;
 
   const content = message && typeof message["content"] === "string" ? message["content"] : "";
-  const reasoningContent =
+  const rawReasoning =
     message && typeof message["reasoning_content"] === "string" && message["reasoning_content"].length > 0
       ? message["reasoning_content"]
-      : undefined;
+      : message && typeof message["reasoning"] === "string" && message["reasoning"].length > 0
+        ? message["reasoning"]
+        : undefined;
+  const reasoningContent = rawReasoning;
   const toolCalls = message ? parseChatToolCalls(message["tool_calls"]) : [];
   let stopReason = mapChatStopReason(firstChoice?.["finish_reason"]);
   if (stopReason === "unknown" && toolCalls.length > 0) {
@@ -212,7 +234,11 @@ function parseChatCompletionResponse(payload: unknown): GenerateResponse {
 export function createChatCompletionsClient(options: OpenAiCompatibleOptions): ProviderClient {
   const provider = options.providerName ?? "custom";
   const baseURL = normalizeBaseUrl(options.baseURL);
-  const preserveReasoning = options.preserveReasoningInMessages === true;
+  const bodyOptions = {
+    preserveReasoningInMessages: options.preserveReasoningInMessages === true,
+    useMaxCompletionTokensForReasoning: options.useMaxCompletionTokensForReasoning === true,
+    omitTemperatureForReasoning: options.omitTemperatureForReasoning === true,
+  };
   const endpoint = joinEndpoint(baseURL, "/chat/completions");
   const modelsEndpoint = joinEndpoint(baseURL, "/models");
 
@@ -229,7 +255,7 @@ export function createChatCompletionsClient(options: OpenAiCompatibleOptions): P
       const response = await providerFetch(endpoint, {
         method: "POST",
         headers: makeHeaders("application/json"),
-        body: JSON.stringify(buildChatBody(request, false, preserveReasoning)),
+        body: JSON.stringify(buildChatBody(request, false, bodyOptions)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
         maxRetries: options.maxRetries,
@@ -242,7 +268,7 @@ export function createChatCompletionsClient(options: OpenAiCompatibleOptions): P
       const response = await providerFetch(endpoint, {
         method: "POST",
         headers: makeHeaders("text/event-stream"),
-        body: JSON.stringify(buildChatBody(request, true, preserveReasoning)),
+        body: JSON.stringify(buildChatBody(request, true, bodyOptions)),
         signal: request.signal,
         timeoutMs: options.timeoutMs,
         maxRetries: options.maxRetries,
@@ -278,8 +304,14 @@ export function createChatCompletionsClient(options: OpenAiCompatibleOptions): P
 
         const delta = isRecord(choice["delta"]) ? choice["delta"] : undefined;
         if (delta !== undefined) {
-          if (typeof delta["reasoning_content"] === "string" && delta["reasoning_content"].length > 0) {
-            yield { type: "reasoning_delta", text: delta["reasoning_content"] };
+          const deltaReasoning =
+            typeof delta["reasoning_content"] === "string" && delta["reasoning_content"].length > 0
+              ? delta["reasoning_content"]
+              : typeof delta["reasoning"] === "string" && delta["reasoning"].length > 0
+                ? delta["reasoning"]
+                : undefined;
+          if (deltaReasoning !== undefined) {
+            yield { type: "reasoning_delta", text: deltaReasoning };
           }
           if (typeof delta["content"] === "string" && delta["content"].length > 0) {
             yield { type: "text_delta", text: delta["content"] };

@@ -32,6 +32,8 @@ export interface RosterMember {
 }
 
 export interface BoardMessage {
+  /** Monotonic sequence number (1-based). Also encoded in `id` as `msg-<seq>`. */
+  readonly seq: number;
   readonly id: string;
   readonly from: string;
   readonly to: readonly string[];
@@ -39,4 +41,6 @@ export interface BoardMessage {
   readonly content: string;
   readonly timestamp: string;
   readonly depth: number;
+  /** Optional semantic tag (for example "brief" or "report"). */
+  readonly kind?: string;
 }

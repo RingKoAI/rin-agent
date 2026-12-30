@@ -242,6 +242,56 @@ describe("Agent", () => {
     expect(recordedRequests[1]?.messages.some((m) => m.role === "tool")).toBe(true);
   });
 
+  test("stops after a tool result that requests it without another model call", async () => {
+    const client = createFakeClient([
+      [
+        {
+          type: "tool_call",
+          toolCall: { id: "call_park", name: "park", arguments: "{}" },
+        },
+        { type: "done", stopReason: "tool_calls" },
+      ],
+    ]);
+    let calls = 0;
+    const events: AgentEvent[] = [];
+    const agent = new Agent({
+      client,
+      model: "fake/model-1",
+      executeTool: async () => {
+        calls += 1;
+        return { ok: true, output: "sleeping", stop: true };
+      },
+    });
+
+    const generator = agent.stream("wait for work");
+    let finalResult;
+    while (true) {
+      const next = await generator.next();
+      if (next.done) {
+        finalResult = next.value;
+        break;
+      }
+      events.push(next.value);
+    }
+
+    expect(finalResult.stopReason).toBe("tool_stop");
+    expect(finalResult.turns).toBe(1);
+    expect(calls).toBe(1);
+    expect(events.map((event) => event.type)).toEqual([
+      "turn_start",
+      "tool_call",
+      "tool_result",
+      "turn_end",
+    ]);
+    expect(events.at(-1)).toMatchObject({ type: "turn_end", stopReason: "tool_stop" });
+    expect(finalResult.messages.at(-1)).toMatchObject({
+      role: "tool",
+      toolCallId: "call_park",
+      toolName: "park",
+      content: "sleeping",
+    });
+  });
+
   test("terminates cleanly with doom_loop after consecutive identical failing tool calls", async () => {
     const repeatedCall: readonly StreamEvent[] = [
       {

@@ -1,4 +1,4 @@
-import { Activity, ArrowDown, ArrowUp, Brain, CornerDownRight, Folder, GitBranch, ImagePlus, ListOrdered, ListTree, LoaderCircle, MessageSquare, Paperclip, Pencil, Square, Terminal, ThumbsDown, ThumbsUp, User, Wrench, X } from 'lucide-react'
+import { Activity, ArrowDown, ArrowUp, Brain, CornerDownRight, Folder, GitBranch, ImagePlus, ListOrdered, ListTree, LoaderCircle, MessageSquare, Network, Paperclip, Pencil, Square, Terminal, ThumbsDown, ThumbsUp, User, Wrench, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { useNavigate, useOutletContext, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -6,6 +6,8 @@ import {
   compact,
   fetchContext,
   fetchFeedback,
+  fetchSkills,
+  fetchWorkflows,
   forkSession,
   reload,
   sendFeedback,
@@ -43,6 +45,7 @@ import { isPendingSessionId } from '@/lib/conversations'
 import { quickJumpAnchorId, quickJumpPreview, type QuickJumpItem } from '@/lib/quick-jump'
 import { extractDroppedFiles, extractPastedFiles, hasFileTransfer, validateIntakeFiles } from '@/lib/attachment-intake'
 import { appendToDraft, installHostBridge } from '@/lib/host-bridge'
+import { applyMention, extractActiveMention, filterMentions, type MentionItem } from '@/lib/mentions'
 import { CopyButton } from '@/components/chat/copy-button'
 import { QuickJump } from '@/components/chat/quick-jump'
 import { ToolCallList, TurnToolActivity, ToolResult } from '@/components/chat/tool-activity'
@@ -108,8 +111,12 @@ function MessageRow({
     }
   }
   return (
-    <div className="group min-w-0 space-y-2" data-chat-message {...anchorId === undefined ? {} : { id: anchorId }}>
-      <div className="flex items-center gap-2">
+    <div
+      className={cn('group min-w-0 space-y-2', isUser && 'flex flex-col items-end')}
+      data-chat-message
+      {...anchorId === undefined ? {} : { id: anchorId }}
+    >
+      <div className={cn('flex items-center gap-2', isUser && 'flex-row-reverse')}>
         <div
           className={cn(
             'mt-0.5 grid size-7 shrink-0 place-items-center rounded-full ring-1 ring-border',
@@ -125,13 +132,17 @@ function MessageRow({
           <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">{t('message.cancelled')}</span>
         ) : null}
       </div>
-      <div className="min-w-0 space-y-2">
-        {message.reasoning && showThinking ? (
+      <div className={cn('min-w-0 space-y-2', isUser && 'flex w-full flex-col items-end')}>
+        {message.reasoning ? (
           <Card className="gap-0 border-dashed bg-muted/30 py-0 shadow-none">
             <CardContent className="px-3 py-2">
-              <details>
-                <summary className="cursor-pointer text-xs text-muted-foreground">{t('message.reasoning')}</summary>
-                <pre className="mt-1 font-mono text-xs whitespace-pre-wrap text-muted-foreground">{message.reasoning}</pre>
+              <details open={showThinking}>
+                <summary className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <Brain className="size-3 shrink-0" aria-hidden="true" />
+                  <span>{t('message.reasoning')}</span>
+                  <span className="ml-auto font-mono text-[10px] opacity-75">{message.reasoning.length}</span>
+                </summary>
+                <pre className="mt-1.5 font-mono text-xs whitespace-pre-wrap text-muted-foreground">{message.reasoning}</pre>
               </details>
             </CardContent>
           </Card>
@@ -147,7 +158,7 @@ function MessageRow({
             )
           ) : isUser ? (
             editing ? (
-              <div className="space-y-2">
+              <div className="w-full max-w-[82%] space-y-2">
                 <textarea
                   className="min-h-20 w-full resize-y rounded-md border bg-background p-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   value={draft}
@@ -164,7 +175,9 @@ function MessageRow({
                 </div>
               </div>
             ) : (
-              <div className="text-sm leading-relaxed whitespace-pre-wrap">{message.content}</div>
+              <div className="max-w-[82%] rounded-2xl rounded-tr-sm bg-primary px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-primary-foreground shadow-xs">
+                {message.content}
+              </div>
             )
           ) : (
             <Markdown content={message.content} />
@@ -172,7 +185,7 @@ function MessageRow({
         ) : null}
         {showCalls && message.toolCalls && message.toolCalls.length > 0 ? <ToolCallList calls={message.toolCalls} results={toolResults} busy={toolBusy} showDetails={showTools} t={t} /> : null}
         {!isTool ? (
-          <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+          <div className={cn('flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100', isUser && 'justify-end')}>
             {message.content ? (
               <CopyButton text={message.content} t={t} />
             ) : null}
@@ -243,6 +256,41 @@ export function ChatPage() {
   const context = contextResult?.key === contextKey ? contextResult.value : null
   const [view, setView] = useState<'chat' | 'trajectory'>('chat')
   const [taskView, setTaskView] = useState<string | null>(null)
+  const [mentionItems, setMentionItems] = useState<MentionItem[]>([])
+
+  useEffect(() => {
+    let active = true
+    void Promise.allSettled([fetchWorkflows(), fetchSkills()]).then(([wfRes, skillRes]) => {
+      if (!active) return
+      const items: MentionItem[] = []
+      if (wfRes.status === 'fulfilled') {
+        for (const role of wfRes.value.roles ?? []) {
+          items.push({
+            id: role.name,
+            label: role.name,
+            kind: 'role',
+            description: role.description,
+            insertText: role.name,
+          })
+        }
+      }
+      if (skillRes.status === 'fulfilled') {
+        for (const skill of skillRes.value ?? []) {
+          items.push({
+            id: `skill:${skill.name}`,
+            label: skill.name,
+            kind: 'skill',
+            description: skill.description,
+            insertText: `skill:${skill.name}`,
+          })
+        }
+      }
+      setMentionItems(items)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
   const [feedbackState, setFeedbackState] = useState<{ sessionId: string; value: Record<number, 'up' | 'down'> } | null>(null)
   const feedback = feedbackState !== null && feedbackState.sessionId === app.sessionId ? feedbackState.value : {}
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -513,7 +561,7 @@ export function ChatPage() {
   function renderMessage(index: number, showCalls: boolean, toolBusy: boolean) {
     const message = app.messages[index]!
     if (message.role === 'system' || toolActivity.attached.has(index) || (message.role === 'tool' && !showCalls)) return null
-    if (message.role === 'assistant' && !message.content && (!message.reasoning || !showThinking) && !showCalls) return null
+    if (message.role === 'assistant' && !message.content && !message.reasoning && !showCalls) return null
     return <MessageRow key={index} message={message} index={index} forkIndex={forkIndexes[index]} showThinking={showThinking} showTools={showTools}
       {...quickJumpIndexes.has(String(index)) ? { anchorId: quickJumpAnchorId(String(index)) } : {}}
       onBranch={branch} onEdit={edit} onFeedback={rate} feedback={feedback[index]} toolResults={toolActivity.results.get(index)} busy={app.busy || isPendingSessionId(app.sessionId)} showCalls={showCalls} toolBusy={toolBusy} />
@@ -528,6 +576,8 @@ export function ChatPage() {
   const workspaceLabel = app.info?.project?.name ?? app.info?.workspace?.split(/[\\/]/).filter(Boolean).at(-1) ?? t('workspace.title')
   const commandHints =
     draft.startsWith('/') && !draft.includes(' ') ? COMMANDS.filter((command) => command.name.startsWith(draft.slice(1))) : []
+  const activeMention = commandHints.length === 0 ? extractActiveMention(draft) : null
+  const mentionHints = activeMention ? filterMentions(mentionItems, activeMention.query) : []
 
   return (
     <div
@@ -573,6 +623,7 @@ export function ChatPage() {
         <Button size="sm" variant={view === 'chat' ? 'secondary' : 'ghost'} aria-pressed={view === 'chat'} className="shrink-0" onClick={() => setView('chat')}><MessageSquare />{t('trajectory.chat')}</Button>
         <Button size="sm" variant={view === 'trajectory' ? 'secondary' : 'ghost'} aria-pressed={view === 'trajectory'} className="shrink-0" onClick={() => setView('trajectory')}><Activity />{t('trajectory.title')}</Button>
         <Button size="sm" variant="ghost" className="shrink-0" onClick={() => openRightSidebar('files')}><ListTree />{t('workspace.title')}</Button>
+        <Button size="sm" variant="ghost" className="shrink-0" onClick={() => openRightSidebar('swarm')}><Network />{t('swarm.title')}</Button>
         {app.tasks.length > 0 ? (
           <Select
             value={taskView ?? TASK_VIEW_MAIN}
@@ -701,6 +752,25 @@ export function ChatPage() {
               ))}
             </div>
           ) : null}
+          {activeMention !== null && mentionHints.length > 0 ? (
+            <div className="flex flex-col gap-0.5 px-2 pt-2">
+              {mentionHints.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="flex items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors hover:bg-accent"
+                  onClick={() => {
+                    setDraft(applyMention(draft, activeMention.start, item.insertText))
+                    composerRef.current?.focus()
+                  }}
+                >
+                  <span className="font-mono text-foreground">@{item.insertText}</span>
+                  <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">{item.kind}</Badge>
+                  {item.description ? <span className="truncate text-muted-foreground">{item.description}</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
           {attachments.length > 0 || uploadingCount > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5 px-3 pt-3">
               {attachments.map((file) => (
@@ -749,6 +819,18 @@ export function ChatPage() {
               }}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return
+                if (event.key === 'Tab') {
+                  if (activeMention !== null && mentionHints.length > 0) {
+                    event.preventDefault()
+                    setDraft(applyMention(draft, activeMention.start, mentionHints[0]!.insertText))
+                    return
+                  }
+                  if (commandHints.length > 0) {
+                    event.preventDefault()
+                    setDraft(`/${commandHints[0]!.name} `)
+                    return
+                  }
+                }
                 if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
                   if (event.ctrlKey || event.metaKey) {
                     event.preventDefault()

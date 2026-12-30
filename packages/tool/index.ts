@@ -46,8 +46,10 @@ export {
   MAX_TODO_ITEMS,
   TODO_STATUSES,
   TodoStore,
+  createTodoTools,
   type TodoItem,
   type TodoStatus,
+  type TodoWriteInput,
 } from "./src/todo/index.ts";
 
 export {
@@ -95,3 +97,15 @@ export {
   type SubtaskRunner,
   type TaskToolInput,
 } from "./src/task/index.ts";
+
+export {
+  AUTOPILOT_UNAVAILABLE_ASK_MESSAGE,
+  askUserTool,
+  type AskAnswerItem,
+  type AskQuestionItem,
+  type AskQuestionOption,
+  type AskUserHandler,
+  type AskUserInput,
+  type AskUserRequest,
+  type AskUserResponse,
+} from "./src/ask/index.ts";

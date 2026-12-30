@@ -24,6 +24,7 @@ export interface ProviderConfig {
   readonly name: string;
   readonly type: string;
   readonly baseURL?: string;
+  readonly region?: string;
   readonly enabled?: boolean;
   readonly models: readonly ModelConfig[];
 }

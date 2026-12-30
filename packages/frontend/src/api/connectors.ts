@@ -19,6 +19,28 @@ export interface McpPayload {
   map: Record<string, Record<string, unknown>>;
 }
 
+export interface WorkflowRoleSummary {
+  name: string;
+  description: string;
+  capabilities: string[];
+}
+
+export interface WorkflowSummary {
+  id: string;
+  label: string;
+  description: string;
+  roles: WorkflowRoleSummary[];
+}
+
+export interface WorkflowInventory {
+  workflows: WorkflowSummary[];
+  roles: WorkflowRoleSummary[];
+}
+
+export function fetchWorkflows(): Promise<WorkflowInventory> {
+  return getJson<WorkflowInventory>("/api/workflows");
+}
+
 export function fetchMcp(): Promise<McpPayload> {
   return getJson<McpPayload>("/api/mcp");
 }

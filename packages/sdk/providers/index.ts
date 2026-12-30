@@ -57,8 +57,16 @@ export {
   type ProviderFactoryOptions,
 } from "./factory.ts";
 
+export {
+  PROVIDER_PRESETS,
+  getProviderPreset,
+  type ProviderPresetDef,
+  type ProviderTransport,
+} from "./presets/index.ts";
+
 export * from "./custom/index.ts";
 export * from "./openai/index.ts";
 export * from "./anthropic/index.ts";
 export * from "./gemini/index.ts";
+export * from "./bedrock/index.ts";
 export * from "./other/index.ts";

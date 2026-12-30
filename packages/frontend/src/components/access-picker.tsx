@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Check, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
-import { setPermissionPreset, type PermissionPreset } from '@/api'
+import { setRuntimeMode, type RuntimeMode } from '@/api'
 import { Button } from '@/components/ui/button'
 import {
   AlertDialog,
@@ -22,24 +22,32 @@ import {
 import { useI18n, type MessageKey } from '@/i18n'
 import { useApp } from '@/store'
 
-const MODES: { value: PermissionPreset; label: MessageKey; description: MessageKey }[] = [
+const MODES: { value: RuntimeMode; label: MessageKey; description: MessageKey }[] = [
   { value: 'read-only', label: 'access.readOnly', description: 'access.readOnly.desc' },
-  { value: 'default', label: 'access.default', description: 'access.default.desc' },
-  { value: 'full-access', label: 'access.full', description: 'access.full.desc' },
+  { value: 'agent', label: 'access.agent', description: 'access.agent.desc' },
+  { value: 'orchestrator', label: 'access.orchestrator', description: 'access.orchestrator.desc' },
+  { value: 'autopilot', label: 'access.autopilot', description: 'access.autopilot.desc' },
 ]
+
+function resolveCurrentMode(info: ReturnType<typeof useApp>['info']): RuntimeMode {
+  if (info?.runtimeMode) return info.runtimeMode
+  if (info?.permissionPreset === 'read-only') return 'read-only'
+  if (info?.permissionPreset === 'full-access') return 'orchestrator'
+  return 'agent'
+}
 
 export function AccessPicker() {
   const { t } = useI18n()
   const app = useApp()
-  const current = app.info?.permissionPreset ?? 'custom'
-  const currentLabel = MODES.find((mode) => mode.value === current)?.label ?? 'access.custom'
-  const [confirming, setConfirming] = useState(false)
+  const current = resolveCurrentMode(app.info)
+  const currentLabel = MODES.find((mode) => mode.value === current)?.label ?? 'access.agent'
+  const [confirmingAutopilot, setConfirmingAutopilot] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  function apply(mode: PermissionPreset): void {
-    if (saving) return
+  function apply(mode: RuntimeMode): void {
+    if (saving || mode === current) return
     setSaving(true)
-    setPermissionPreset(mode)
+    setRuntimeMode(mode)
       .then(() => {
         app.refreshInfo()
         toast.success(t('access.changed'))
@@ -48,9 +56,9 @@ export function AccessPicker() {
       .finally(() => setSaving(false))
   }
 
-  function choose(mode: PermissionPreset): void {
-    if (mode === 'full-access' && current !== 'full-access') {
-      setConfirming(true)
+  function choose(mode: RuntimeMode): void {
+    if (mode === 'autopilot' && current !== 'autopilot') {
+      setConfirmingAutopilot(true)
       return
     }
     apply(mode)
@@ -65,7 +73,7 @@ export function AccessPicker() {
             <span className="truncate">{t(currentLabel)}</span>
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" side="top" className="w-72">
+        <DropdownMenuContent align="start" side="top" className="w-80">
           {MODES.map((mode) => (
             <DropdownMenuItem key={mode.value} className="items-start gap-2" onClick={() => choose(mode.value)}>
               <span className="flex min-w-0 flex-col gap-0.5">
@@ -77,21 +85,21 @@ export function AccessPicker() {
           ))}
         </DropdownMenuContent>
       </DropdownMenu>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+      <AlertDialog open={confirmingAutopilot} onOpenChange={setConfirmingAutopilot}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t('access.full.confirmTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>{t('access.full.confirmDesc')}</AlertDialogDescription>
+            <AlertDialogTitle>{t('access.autopilot.confirmTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('access.autopilot.confirmDesc')}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('access.full.cancel')}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                setConfirming(false)
-                apply('full-access')
+                setConfirmingAutopilot(false)
+                apply('autopilot')
               }}
             >
-              {t('access.full.confirm')}
+              {t('access.autopilot.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

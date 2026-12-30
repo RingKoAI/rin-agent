@@ -98,6 +98,17 @@ describe("SessionStore lifecycle", () => {
     expect(store.getMeta(created.id)).toBeUndefined();
   });
 
+  it("exposes a validated directory for auxiliary session state", () => {
+    const rootDir = createTempRoot();
+    const store = new SessionStore({ workspace: join(rootDir, "ws"), rootDir });
+    const meta = store.create({ id: "session-dir" });
+
+    expect(store.directory(meta.id)).toBe(join(store.workspaceDir, meta.id));
+    expect(store.directory("session-dir").startsWith(store.workspaceDir)).toBe(true);
+    expect(() => store.directory("../escape")).toThrow(RangeError);
+    expect(() => store.directory("a/b")).toThrow(RangeError);
+  });
+
   it("isolates sessions per workspace", () => {
     const rootDir = createTempRoot();
     const storeA = new SessionStore({ workspace: join(rootDir, "ws-a"), rootDir });

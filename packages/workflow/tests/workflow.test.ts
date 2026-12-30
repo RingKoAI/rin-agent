@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { ProviderConfig } from "@ringko-ai/configs";
 import {
+  BUILTIN_ROLE_PRESETS,
   BUILTIN_WORKFLOWS,
   MAX_BOARD_MESSAGES,
   SwarmMessageBoard,
   SwarmRoster,
   SwarmRouter,
   WorkflowRegistry,
+  getBuiltinRolePreset,
   isValidWorkerName,
   parseMentions,
   type BoardMessage,
@@ -220,18 +222,55 @@ describe("SwarmRouter", () => {
 });
 
 describe("WorkflowRegistry presets", () => {
-  test("preloads agent, swarm, and review presets with no provider field on roles", () => {
+  test("preloads built-in agent, swarm, review, and specialist sub-swarm presets with no provider field on roles", () => {
     const registry = new WorkflowRegistry();
-    expect(registry.list().map((wf) => wf.id)).toEqual(["agent", "swarm", "review"]);
+    expect(registry.list().map((wf) => wf.id)).toEqual([
+      "agent",
+      "swarm",
+      "review",
+      "explore",
+      "architect",
+      "frontend",
+      "backend",
+      "tester",
+      "orchestrator",
+    ]);
 
     const swarm = registry.get("swarm");
     expect(swarm).toBeDefined();
     expect(swarm?.roles.map((role) => role.name)).toEqual(["explorer", "coder", "reviewer"]);
 
+    const orchestrator = registry.get("orchestrator");
+    expect(orchestrator).toBeDefined();
+    expect(orchestrator?.roles.map((role) => role.name)).toEqual([
+      "explorer",
+      "architect",
+      "frontend",
+      "backend",
+      "tester",
+      "reviewer",
+    ]);
+
     for (const workflow of BUILTIN_WORKFLOWS) {
       for (const role of workflow.roles) {
         expect(Object.prototype.hasOwnProperty.call(role, "provider")).toBe(false);
       }
+    }
+  });
+
+  test("resolves built-in role presets by canonical name and alias", () => {
+    expect(getBuiltinRolePreset("explorer")?.capabilities).toEqual(["read"]);
+    expect(getBuiltinRolePreset("EXPLORE")?.name).toBe("explorer");
+    expect(getBuiltinRolePreset("architect")?.capabilities).toEqual(["read"]);
+    expect(getBuiltinRolePreset("frontend")?.capabilities).toEqual(["read", "write", "execute"]);
+    expect(getBuiltinRolePreset("backend")?.capabilities).toEqual(["read", "write", "execute"]);
+    expect(getBuiltinRolePreset("test")?.name).toBe("tester");
+    expect(getBuiltinRolePreset("review")?.name).toBe("reviewer");
+    expect(getBuiltinRolePreset("   ")).toBeUndefined();
+    expect(getBuiltinRolePreset("unknown-role")).toBeUndefined();
+
+    for (const role of Object.values(BUILTIN_ROLE_PRESETS)) {
+      expect(Object.prototype.hasOwnProperty.call(role, "provider")).toBe(false);
     }
   });
 

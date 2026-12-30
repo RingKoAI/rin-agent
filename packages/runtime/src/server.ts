@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  DEFAULT_THINKING_LEVEL,
   claimBackendRegistration,
   listBackendRegistrations,
   localBackendOrigin,
@@ -15,6 +16,7 @@ import { TerminalSessions, type TerminalSocketData, type TerminalWebSocket } fro
 import { loadWebPreferences } from "./server/web-prefs.ts";
 import { handleApiRequest } from "./server/routes.ts";
 import type { AttachedClient, ServerContext } from "./server/context.ts";
+import { createSwarmAutoWakeController, type SwarmAutoWakeController } from "./server/swarm-auto-wake.ts";
 
 export const BACKEND_PROTOCOL_VERSION = 1 as const;
 export const MAX_REQUEST_BODY_BYTES = MAX_HTTP_BODY_BYTES;
@@ -214,8 +216,14 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
     throw new RangeError("Backend authToken must not be an empty string.");
   }
 
-  const harness = options.harness ?? createAgentHarness(options);
-  const env = harness.env;
+  const initialHarness =
+    options.harness
+    ?? createAgentHarness({
+      ...options,
+      thinkingLevel: options.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
+    });
+  const registrationWorkspace = initialHarness.runtime.workspace;
+  const env = initialHarness.env;
   const webuiEnabled = options.webuiEnabled === true;
   const canonicalWebUiRoot = webuiEnabled ? resolveWebUiRoot(options.webuiDir) : undefined;
   const instance = options.instance ?? randomUUID();
@@ -223,29 +231,101 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
   const sync = new SyncHub(instance);
   const attachedClients = new Map<string, AttachedClient>();
   const activeRuns = new Map<string, import("./server/context.ts").RunState>();
-  const terminals = new TerminalSessions(harness.runtime.workspace);
   let globalApprovedTools = new Set<string>();
   try {
     globalApprovedTools = new Set(loadWebPreferences(env).approvedTools);
   } catch {
     globalApprovedTools = new Set();
   }
+  let stopping = false;
+  let switchingWorkspace = false;
+  let autoWakeImpl: SwarmAutoWakeController | undefined;
+  const autoWake: SwarmAutoWakeController = {
+    bind: (harness) => autoWakeImpl?.bind(harness),
+    schedule: (sessionId) => autoWakeImpl?.schedule(sessionId),
+    cancel: (sessionId) => autoWakeImpl?.cancel(sessionId),
+    dispose: () => autoWakeImpl?.dispose(),
+  };
   const ctx: ServerContext = {
-    harness,
+    harness: initialHarness,
     env,
     configPath: options.configPath,
     authToken,
     webuiEnabled,
     instance,
     sync,
+    swarmAutoWake: autoWake,
     attachedClients,
     activeRuns,
-    terminals,
+    terminals: new TerminalSessions(initialHarness.runtime.workspace),
     lastRunErrors: new Map(),
     globalApprovedTools,
+    async switchWorkspace(targetPath: string): Promise<void> {
+      if (ctx.activeRuns.size > 0) {
+        throw new Error("Cannot switch workspace while runs are active.");
+      }
+      const resolved = resolve(targetPath);
+      let stat;
+      try {
+        stat = statSync(resolved);
+      } catch {
+        throw new RangeError("Target workspace directory does not exist.");
+      }
+      if (!stat.isDirectory()) {
+        throw new RangeError("Target workspace path is not a directory.");
+      }
+      let canonicalTarget = resolved;
+      try {
+        canonicalTarget = realpathSync(resolved);
+      } catch {
+        // Keep resolved path when realpath is unavailable.
+      }
+      let canonicalCurrent = resolve(ctx.harness.runtime.workspace);
+      try {
+        canonicalCurrent = realpathSync(canonicalCurrent);
+      } catch {
+        // Keep resolved path.
+      }
+      const same =
+        process.platform === "win32"
+          ? canonicalTarget.toLowerCase() === canonicalCurrent.toLowerCase()
+          : canonicalTarget === canonicalCurrent;
+      if (same) return;
+
+      switchingWorkspace = true;
+      try {
+        const prevHarness = ctx.harness;
+        const prevTerminals = ctx.terminals;
+        const { harness: _ignoredHarness, ...baseHarnessOptions } = options;
+        const nextHarness = createAgentHarness({
+          ...baseHarnessOptions,
+          workspace: canonicalTarget,
+          env,
+          mode: prevHarness.runtime.mode,
+          workflow: prevHarness.runtime.workflow,
+          ...(prevHarness.runtime.model !== undefined ? { model: prevHarness.runtime.model.selector } : {}),
+          thinkingLevel: prevHarness.thinkingLevel ?? DEFAULT_THINKING_LEVEL,
+          logger: prevHarness.logger,
+        });
+        await prevTerminals.closeAll().catch(() => {});
+        await prevHarness.close().catch(() => {});
+        ctx.harness = nextHarness;
+        ctx.terminals = new TerminalSessions(nextHarness.runtime.workspace);
+        ctx.lastRunErrors.clear();
+        void nextHarness.loadPlugins();
+        ctx.sync.publish("workspace");
+        autoWakeImpl?.bind(nextHarness);
+      } finally {
+        switchingWorkspace = false;
+      }
+    },
   };
 
-  let stopping = false;
+  autoWakeImpl = createSwarmAutoWakeController(ctx, {
+    isBlocked: () => stopping || switchingWorkspace,
+  });
+  autoWakeImpl.bind(initialHarness);
+
   let stopPromise: Promise<void> | undefined;
   let serverRef: { stop(closeActiveConnections?: boolean): void } | undefined;
 
@@ -256,7 +336,8 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
     stopping = true;
     stopPromise = (async () => {
       try {
-        removeBackendRegistration(harness.runtime.workspace, options.configPath, instance, env);
+        ctx.swarmAutoWake.dispose();
+        removeBackendRegistration(registrationWorkspace, options.configPath, instance, env);
       } finally {
         for (const state of activeRuns.values()) {
           try {
@@ -265,11 +346,11 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
             // Already aborted.
           }
         }
-        await terminals.closeAll().catch(() => {});
+        await ctx.terminals.closeAll().catch(() => {});
         if (serverRef !== undefined) {
           serverRef.stop(true);
         }
-        await harness.close();
+        await ctx.harness.close();
       }
     })();
     return stopPromise;
@@ -318,7 +399,7 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
         } catch {
           return jsonResponse({ error: "Invalid terminal session." }, 400);
         }
-        if (!terminals.has(terminalId)) {
+        if (!ctx.terminals.has(terminalId)) {
           return jsonResponse({ error: "Terminal session is unavailable." }, 404);
         }
         const upgraded = srv.upgrade(request, { data: { terminalId } });
@@ -354,7 +435,7 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
     websocket: {
       open(ws) {
         try {
-          terminals.attachSocket(ws.data.terminalId, ws as unknown as TerminalWebSocket);
+          ctx.terminals.attachSocket(ws.data.terminalId, ws as unknown as TerminalWebSocket);
         } catch (error) {
           try {
             ws.send(JSON.stringify({ type: "error", message: errorMessageOf(error) }));
@@ -369,13 +450,13 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
         }
       },
       message(ws, message) {
-        terminals.handleMessage(
+        ctx.terminals.handleMessage(
           ws as unknown as TerminalWebSocket,
           typeof message === "string" ? message : new Uint8Array(message),
         );
       },
       close(ws) {
-        terminals.handleSocketClose(ws as unknown as TerminalWebSocket);
+        ctx.terminals.handleSocketClose(ws as unknown as TerminalWebSocket);
       },
     },
   });
@@ -388,13 +469,13 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
   try {
     registration = claimBackendRegistration(
       {
-        workspace: harness.runtime.workspace,
+        workspace: registrationWorkspace,
         ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
         url: boundUrl,
         pid: process.pid,
         instance,
         startedAt: Date.now(),
-        mode: harness.runtime.mode,
+        mode: ctx.harness.runtime.mode,
       },
       env,
     );
@@ -403,14 +484,16 @@ export function startBackendServer(options: BackendServerOptions = {}): BackendS
     throw error;
   }
 
-  void harness.loadPlugins();
+  void ctx.harness.loadPlugins();
 
   return {
     url: boundUrl,
     port: boundPort,
     instance,
     registration,
-    harness,
+    get harness() {
+      return ctx.harness;
+    },
     stop: shutdown,
   };
 }

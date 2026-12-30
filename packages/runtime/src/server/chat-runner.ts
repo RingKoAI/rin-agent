@@ -5,6 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@ringko-ai/sdk";
+import type { AskUserRequest, AskUserResponse } from "@ringko-ai/tool";
 import { DEFAULT_AUTOPILOT_PROMISE, type AgentHarness } from "../harness.ts";
 import {
   loadWebPreferences,
@@ -23,6 +24,7 @@ import {
   parseToolArguments,
   toRkhApproval,
   toSessionUsage,
+  todoItemsFromStore,
   type RkhSessionUsage,
 } from "./protocol.ts";
 import type { RunState, ServerContext } from "./context.ts";
@@ -169,6 +171,8 @@ export interface PreparedRun {
   readonly rawPrompt: string;
   readonly attachments: string[];
   readonly loop: LoopSettings | undefined;
+  /** Optional stable marker placed before any pending wakeup notifications, such as "[swarm]" for automatic coordinator wakes. */
+  readonly promptPrefix?: string;
 }
 
 export type PrepareResult =
@@ -269,6 +273,54 @@ export function prepareChatRun(ctx: ServerContext, body: Record<string, unknown>
       rawPrompt: trimmed,
       attachments,
       loop,
+    },
+  };
+}
+
+const SWARM_WAKE_PREFIX = "[swarm]";
+const SWARM_WAKE_PROMPT = "Board activity needs attention. Read the board, continue the swarm work, and keep the user goal moving.";
+
+/**
+ * Prepare an internally triggered coordinator turn for a pending swarm wakeup.
+ * Unlike prepareChatRun this never starts an autopilot loop: one wakeup produces one
+ * coordinator response unless the response itself starts more work. The turn is recorded
+ * as a normal user message marked with the plugin prefix "[swarm]", and the wakeup queue
+ * is drained by harness.runPrompt exactly as it is for a user turn.
+ */
+export function prepareSwarmWakeRun(ctx: ServerContext, sessionId: string): PrepareResult {
+  if (ctx.activeRuns.has(sessionId)) {
+    return { ok: false, status: 409, error: "This session already has an active run. Queue the message until it finishes." };
+  }
+  if (ctx.activeRuns.size >= MAX_ACTIVE_RUNS) {
+    return { ok: false, status: 429, error: "Too many active sessions. Wait for a running session to finish." };
+  }
+  if (ctx.harness.runtime.model === undefined) {
+    return { ok: false, status: 400, error: "No model is configured. Add a provider and select a model first." };
+  }
+  let meta;
+  try {
+    meta = ctx.harness.sessions.getMeta(sessionId);
+  } catch {
+    meta = undefined;
+  }
+  if (meta === undefined) {
+    return { ok: false, status: 404, error: "Unknown session." };
+  }
+  try {
+    ctx.harness.sessions.updateMeta(sessionId, {
+      model: ctx.harness.runtime.model.selector,
+    });
+  } catch {
+    // Metadata refresh is best-effort; the run still records its actual model.
+  }
+  return {
+    ok: true,
+    run: {
+      sessionId,
+      rawPrompt: SWARM_WAKE_PROMPT,
+      attachments: [],
+      loop: undefined,
+      promptPrefix: SWARM_WAKE_PREFIX,
     },
   };
 }
@@ -376,6 +428,7 @@ async function waitForApproval(
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       state.approvals.delete(id);
+      ctx.sync.publish("session", state.sessionId);
       state.abort.signal.removeEventListener("abort", onAbort);
       if (approved) {
         if (scope === "session") state.sessionApproved.add(request.toolName);
@@ -393,12 +446,64 @@ async function waitForApproval(
         }
       }
       send("approval_closed", { id });
+      ctx.harness.events.emit({
+        kind: "interaction.approval_closed",
+        sessionId: state.sessionId,
+        payload: { id, approved, scope },
+      });
       resolveApproval(approved);
     };
     state.approvals.set(id, { approval, toolName: request.toolName, resolve: finish });
+    ctx.sync.publish("session", state.sessionId);
     send("approval", approval);
+    ctx.harness.events.emit({
+      kind: "interaction.approval",
+      sessionId: state.sessionId,
+      payload: approval,
+    });
     state.abort.signal.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(() => finish(false), MAX_APPROVAL_WAIT_MS);
+    timer.unref?.();
+    if (state.abort.signal.aborted) onAbort();
+  });
+}
+
+function waitForQuestion(
+  ctx: ServerContext,
+  state: RunState,
+  request: AskUserRequest,
+  send: SendFn,
+): Promise<AskUserResponse | null> {
+  const id = randomUUID();
+  return new Promise<AskUserResponse | null>((resolvePromise) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (response: AskUserResponse | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      state.abort.signal.removeEventListener("abort", onAbort);
+      state.questions.delete(id);
+      send("ask_closed", { id });
+      ctx.harness.events.emit({
+        kind: "interaction.ask_closed",
+        sessionId: state.sessionId,
+        payload: { id, cancelled: response === null },
+      });
+      ctx.sync.publish("session", state.sessionId);
+      resolvePromise(response);
+    };
+    const onAbort = (): void => finish(null);
+    state.questions.set(id, { id, input: request, resolve: finish });
+    send("ask", { id, input: request });
+    ctx.harness.events.emit({
+      kind: "interaction.ask",
+      sessionId: state.sessionId,
+      payload: { id, input: request },
+    });
+    ctx.sync.publish("session", state.sessionId);
+    state.abort.signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish(null), MAX_APPROVAL_WAIT_MS);
     timer.unref?.();
     if (state.abort.signal.aborted) onAbort();
   });
@@ -410,6 +515,7 @@ async function runSinglePrompt(
   sessionId: string,
   prompt: string,
   send: SendFn,
+  promptPrefix?: string,
 ): Promise<SingleRunOutcome> {
   const harness = ctx.harness;
   const startedAt = Date.now();
@@ -529,8 +635,10 @@ async function runSinglePrompt(
   try {
     const outcome = await harness.runPrompt(prompt, {
       sessionId,
+      ...(promptPrefix !== undefined ? { promptPrefix } : {}),
       signal: state.abort.signal,
       requestApproval: async (request) => await waitForApproval(ctx, state, request, send),
+      askUser: async (request) => await waitForQuestion(ctx, state, request, send),
       onEvent: handleEvent,
     });
     const durationMs = Date.now() - startedAt;
@@ -632,6 +740,14 @@ function cleanupRun(ctx: ServerContext, state: RunState): void {
     }
   }
   state.approvals.clear();
+  for (const pending of state.questions.values()) {
+    try {
+      pending.resolve(null);
+    } catch {
+      // Ignore resolver errors during teardown.
+    }
+  }
+  state.questions.clear();
   state.busy = false;
   state.partial = null;
   state.steering = [];
@@ -644,6 +760,11 @@ function cleanupRun(ctx: ServerContext, state: RunState): void {
   } catch {
     // Sync publishing is best-effort during shutdown.
   }
+  try {
+    ctx.swarmAutoWake.schedule(state.sessionId);
+  } catch {
+    // Auto-wake scheduling must never block run cleanup.
+  }
 }
 
 async function runConversation(
@@ -653,6 +774,12 @@ async function runConversation(
   send: SendFn,
 ): Promise<void> {
   const { sessionId } = run;
+  const unsubscribeTodo = ctx.harness.events.subscribe(
+    () => {
+      send("todo", { items: todoItemsFromStore(ctx.harness.todos.list()) });
+    },
+    { kinds: ["todo.updated"] },
+  );
   try {
     if (run.loop !== undefined) {
       const loop = run.loop;
@@ -711,7 +838,7 @@ async function runConversation(
     }
 
     const prompt = appendAttachments(run.rawPrompt, run.attachments);
-    const first = await runSinglePrompt(ctx, state, sessionId, prompt, send);
+    const first = await runSinglePrompt(ctx, state, sessionId, prompt, send, run.promptPrefix);
     if (first.status === "cancelled") {
       send("cancelled", {});
       return;
@@ -743,6 +870,7 @@ async function runConversation(
       send("error", { message: errorMessageOf(error) });
     }
   } finally {
+    unsubscribeTodo();
     cleanupRun(ctx, state);
   }
 }
@@ -764,6 +892,7 @@ export function startChatRun(
     partial: { content: "", reasoning: "" },
     steering: [],
     approvals: new Map(),
+    questions: new Map(),
     sessionApproved: new Set(),
     usage: null,
     error: null,

@@ -422,6 +422,32 @@ describe("WebUI backend contract", () => {
     const afterAdd = (await addProjectRes.json()) as { projects: Array<{ name: string; id: string }> };
     const other = afterAdd.projects.find((entry) => entry.name === "Other");
     expect(other).toBeDefined();
+
+    // Rename project over PATCH /api/projects/:id and reject duplicate names.
+    const renameProjectRes = await fetch(`${base}/api/projects/${other!.id}`, {
+      method: "PATCH",
+      headers: jsonHeaders,
+      body: JSON.stringify({ name: "Other Renamed" }),
+    });
+    expect(renameProjectRes.status).toBe(200);
+    const afterRename = (await renameProjectRes.json()) as { projects: Array<{ name: string; id: string }> };
+    expect(afterRename.projects.find((entry) => entry.id === other!.id)?.name).toBe("Other Renamed");
+
+    // List sessions scoped to a non-active project without switching.
+    const projectSessionsRes = await fetch(`${base}/api/projects/${other!.id}/sessions`);
+    expect(projectSessionsRes.status).toBe(200);
+    expect(Array.isArray(await projectSessionsRes.json())).toBe(true);
+
+    // Live-switch to the added project and switch back.
+    const originalCurrentId = projects.current;
+    const switchToOther = await fetch(`${base}/api/projects/${other!.id}/current`, { method: "POST" });
+    expect(switchToOther.status).toBe(200);
+    expect(((await switchToOther.json()) as { current: string }).current).toBe(other!.id);
+
+    const switchBack = await fetch(`${base}/api/projects/${originalCurrentId}/current`, { method: "POST" });
+    expect(switchBack.status).toBe(200);
+    expect(((await switchBack.json()) as { current: string }).current).toBe(originalCurrentId);
+
     const removeProjectRes = await fetch(`${base}/api/projects/${other!.id}`, { method: "DELETE" });
     expect(removeProjectRes.status).toBe(200);
 

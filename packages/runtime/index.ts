@@ -1,4 +1,4 @@
-﻿export {
+export {
   DEFAULT_PERMISSION_MODE,
   DEFAULT_WORKFLOW_PRESET,
   PERMISSION_MODES,
@@ -39,6 +39,45 @@ export {
 } from "@ringko-ai/plugins";
 
 export {
+  BUILTIN_ROLE_PRESETS,
+  BUILTIN_WORKFLOWS,
+  WorkflowRegistry,
+  getBuiltinRolePreset,
+  type SwarmRoleDef,
+  type WorkflowDefinition,
+} from "@ringko-ai/workflow";
+
+export {
+  DEFAULT_MAX_EVENT_HISTORY,
+  DEFAULT_MAX_TIMERS,
+  DEFAULT_MAX_WAKEUP_PER_SESSION,
+  EventBus,
+  RIN_EVENT_KINDS,
+  TimerScheduler,
+  WAKEUP_PRIORITIES,
+  WAKEUP_SOURCE_KINDS,
+  WakeupQueue,
+  formatWakeupPrompt,
+  type EmitRinEventInput,
+  type EnqueueWakeupInput,
+  type EventBusOptions,
+  type EventFilter,
+  type EventHistoryOptions,
+  type EventListener,
+  type RinEventEnvelope,
+  type RinEventKind,
+  type ScheduleIntervalInput,
+  type ScheduleOnceInput,
+  type TimerEntry,
+  type TimerSchedulerOptions,
+  type WaitForWakeupOptions,
+  type WakeupEvent,
+  type WakeupPriority,
+  type WakeupQueueOptions,
+  type WakeupSourceKind,
+} from "@ringko-ai/event";
+
+export {
   ORCHESTRATED_PACKAGES,
   createRuntime,
   type OrchestratedPackage,
@@ -53,6 +92,28 @@ export {
   resolveProviderAuth,
   type ResolveProviderAuthOptions,
 } from "./src/credentials.ts";
+
+export {
+  SwarmManager,
+  type SwarmAddWorkerInput,
+  type SwarmBoardReadRequest,
+  type SwarmBoardReadResult,
+  type SwarmManagerOptions,
+  type SwarmModelsResult,
+  type SwarmParkResult,
+  type SwarmPostResult,
+  type SwarmSnapshot,
+  type SwarmStatus,
+  type SwarmStatusMember,
+} from "./src/swarm/manager.ts";
+
+export {
+  RIN_IDENTITY,
+  RIN_WORKING_RULES,
+  runtimeEnvironmentPrompt,
+  runtimeSystemPrompt,
+  type RuntimePromptOptions,
+} from "./src/runtime-prompt.ts";
 
 export {
   AgentHarness,

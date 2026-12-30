@@ -24,6 +24,7 @@ import { Logger } from "@ringko-ai/log";
 import {
   createAgentHarness,
   createDefaultToolRegistry,
+  isCapabilityAllowed,
   listBackendRegistrations,
   parsePermissionMode,
   parseWorkflowPreset,
@@ -712,6 +713,22 @@ export async function executeAppCommand(
 
   try {
     switch (args.command) {
+      case "workflows": {
+        const harness = buildHarness(effective, logger, env);
+        try {
+          await harness.loadPlugins();
+          for (const wf of harness.workflows.list()) {
+            const roleList = wf.roles
+              .map((role) => `${role.name}[${role.capabilities.join(",")}]`)
+              .join(", ");
+            io.out(`${wf.id} | ${wf.label} | maxDepth=${wf.maxDepth} | roles=${roleList} — ${wf.description}`);
+          }
+          return 0;
+        } finally {
+          await harness.close();
+        }
+      }
+
       case "tools": {
         const registry = createDefaultToolRegistry();
         for (const tool of registry.list()) {
@@ -811,9 +828,9 @@ export async function executeAppCommand(
           io.err("Usage: rin swarm <prompt>");
           return 2;
         }
-        if (effective.mode !== "orchestrator") {
+        if (!isCapabilityAllowed(effective.mode, "orchestrate")) {
           io.err(
-            `Swarm execution requires "orchestrator" mode (current mode: "${effective.mode}"). Pass --mode orchestrator.`,
+            `Swarm execution requires "orchestrator" or "autopilot" mode (current mode: "${effective.mode}"). Pass --mode orchestrator.`,
           );
           return 1;
         }

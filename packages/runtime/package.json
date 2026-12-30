@@ -10,6 +10,7 @@
   "dependencies": {
     "@ringko-ai/command": "workspace:*",
     "@ringko-ai/configs": "workspace:*",
+    "@ringko-ai/event": "workspace:*",
     "@ringko-ai/i18n": "workspace:*",
     "@ringko-ai/log": "workspace:*",
     "@ringko-ai/plugins": "workspace:*",

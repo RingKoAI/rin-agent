@@ -1,7 +1,7 @@
 // Project, workspace and directory endpoints.
 
 import { BASE, UnauthorizedError, authHeaders, getJson } from "./http";
-import type { Info, ProjectsResponse } from "../api";
+import type { Info, ProjectsResponse, SessionMeta } from "../api";
 
 export function fetchInfo(): Promise<Info> {
   // `/api/info` is unauthenticated so the client can learn whether auth is on.
@@ -18,13 +18,22 @@ export function fetchProjects(): Promise<ProjectsResponse> {
   return getJson<ProjectsResponse>("/api/projects");
 }
 
+async function readErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await response.json()) as { error?: unknown };
+    if (typeof data?.error === "string" && data.error.trim().length > 0) {
+      return data.error;
+    }
+  } catch {
+    // Fallback to status message when body is not JSON.
+  }
+  return fallback;
+}
+
 async function projectRequest(init: RequestInit): Promise<ProjectsResponse> {
   const response = await fetch(`${BASE}/api/projects`, init);
   if (response.status === 401) throw new UnauthorizedError();
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(detail || `Request failed (${response.status}).`);
-  }
+  if (!response.ok) throw new Error(await readErrorDetail(response, `Request failed (${response.status}).`));
   return (await response.json()) as ProjectsResponse;
 }
 
@@ -56,10 +65,7 @@ export async function createDirectory(path: string, name: string): Promise<strin
     body: JSON.stringify({ path, name }),
   });
   if (response.status === 401) throw new UnauthorizedError();
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(detail || `Create failed (${response.status}).`);
-  }
+  if (!response.ok) throw new Error(await readErrorDetail(response, `Create failed (${response.status}).`));
   return ((await response.json()) as { path: string }).path;
 }
 
@@ -71,13 +77,24 @@ export function addProject(path: string, name?: string): Promise<ProjectsRespons
   });
 }
 
+export async function renameProject(id: string, name: string): Promise<ProjectsResponse> {
+  const response = await fetch(`${BASE}/api/projects/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: authHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ name }),
+  });
+  if (response.status === 401) throw new UnauthorizedError();
+  if (!response.ok) throw new Error(await readErrorDetail(response, `Rename failed (${response.status}).`));
+  return (await response.json()) as ProjectsResponse;
+}
+
 export async function removeProject(id: string): Promise<ProjectsResponse> {
   const response = await fetch(`${BASE}/api/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
     headers: authHeaders(),
   });
   if (response.status === 401) throw new UnauthorizedError();
-  if (!response.ok) throw new Error(`Remove failed (${response.status}).`);
+  if (!response.ok) throw new Error(await readErrorDetail(response, `Remove failed (${response.status}).`));
   return (await response.json()) as ProjectsResponse;
 }
 
@@ -87,6 +104,10 @@ export async function setCurrentProject(id: string): Promise<ProjectsResponse> {
     headers: authHeaders(),
   });
   if (response.status === 401) throw new UnauthorizedError();
-  if (!response.ok) throw new Error(`Switch failed (${response.status}).`);
+  if (!response.ok) throw new Error(await readErrorDetail(response, `Switch failed (${response.status}).`));
   return (await response.json()) as ProjectsResponse;
+}
+
+export function fetchProjectSessions(id: string): Promise<SessionMeta[]> {
+  return getJson<SessionMeta[]>(`/api/projects/${encodeURIComponent(id)}/sessions`);
 }

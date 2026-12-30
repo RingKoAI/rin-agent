@@ -7,25 +7,31 @@ import {
   DEFAULT_DEEPSEEK_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
   MAX_SSE_LINE_BYTES,
+  PROVIDER_PRESETS,
   ProviderHttpError,
   buildAnthropicAuthorizeUrl,
   buildGeminiAuthorizeUrl,
   buildOpenAiAuthorizeUrl,
   collectStream,
   createAnthropicClient,
+  createBedrockClient,
   createChatCompletionsClient,
   createDeepSeekClient,
   createGeminiClient,
   createOpenAiCompletionsClient,
   createOpenAiResponsesClient,
   createProviderClient,
+  createResponsesClient,
+  encodeAwsEventStreamFrame,
   generatePkcePair,
+  getProviderPreset,
   joinEndpoint,
   loginOpenAiOAuth,
   normalizeBaseUrl,
   parseSseStream,
   providerFetch,
   sanitizeErrorText,
+  signAwsSigV4,
   startOpenAiOAuthServer,
   validateEndpointUrl,
   validateHeaderValue,
@@ -530,7 +536,9 @@ describe("Anthropic Messages client", () => {
     expect(gen.usage).toEqual({ inputTokens: 18, outputTokens: 9, cachedInputTokens: 6 });
     expect(seenHeaders[0]?.["x-api-key"]).toBe("anth-key");
     expect(seenHeaders[0]?.["authorization"]).toBeUndefined();
-    expect(seenBodies[0]?.["system"]).toBe("System rules");
+    expect(seenBodies[0]?.["system"]).toEqual([
+      { type: "text", text: "System rules", cache_control: { type: "ephemeral" } },
+    ]);
     expect(seenBodies[0]?.["max_tokens"]).toBe(2048);
 
     const oauthClient = createAnthropicClient({
@@ -699,8 +707,511 @@ describe("createProviderClient factory", () => {
       ).provider,
     ).toBe("test-provider");
 
+    expect(
+      createProviderClient(
+        { ...base, type: "custom-responses", baseURL: "https://example.com" },
+        { type: "apikey", apiKey: "k" },
+      ).provider,
+    ).toBe("test-provider");
+    expect(
+      createProviderClient(
+        { ...base, type: "responses-compatible", baseURL: "https://example.com" },
+        { type: "apikey", apiKey: "k" },
+      ).provider,
+    ).toBe("test-provider");
+
     expect(() => createProviderClient({ ...base, type: "unknown-vendor" }, { type: "apikey", apiKey: "k" })).toThrow(RangeError);
     expect(() => createProviderClient({ ...base, type: "custom" }, { type: "apikey", apiKey: "k" })).toThrow(RangeError);
+    expect(() => createProviderClient({ ...base, type: "custom-responses" }, { type: "apikey", apiKey: "k" })).toThrow(RangeError);
     expect(() => createProviderClient({ ...base, type: "openai-oauth" }, { type: "apikey", apiKey: "k" })).toThrow(RangeError);
+  });
+});
+
+describe("Custom Responses & Completions reasoning fidelity", () => {
+  test("createResponsesClient parses plaintext reasoning_text, preserves outbound reasoning items, handles response.incomplete, and lists models", async () => {
+    const seenBodies: Record<string, unknown>[] = [];
+    const { url } = startMockServer(async (req) => {
+      const parsedUrl = new URL(req.url);
+      if (req.method === "GET" && parsedUrl.pathname.endsWith("/models")) {
+        return Response.json({ data: [{ id: "custom-r1" }, { id: "custom-flash" }] });
+      }
+      const body = (await req.json()) as Record<string, unknown>;
+      seenBodies.push(body);
+
+      if (body["stream"] === true && body["max_output_tokens"] === 16) {
+        return makeSseResponse([
+          'event: response.reasoning_text.delta\ndata: {"delta":"part1 "}\n\n',
+          'event: response.reasoning_text.delta\ndata: {"delta":"part2"}\n\n',
+          'event: response.output_text.delta\ndata: {"delta":"cut"}\n\n',
+          'event: response.incomplete\ndata: {"response":{"status":"incomplete","usage":{"input_tokens":30,"output_tokens":16,"input_tokens_details":{"cached_tokens":16},"output_tokens_details":{"reasoning_tokens":8}}}}\n\n',
+        ]);
+      }
+
+      return Response.json({
+        status: "completed",
+        output: [
+          {
+            type: "reasoning",
+            content: [{ type: "reasoning_text", text: "plain cot chain" }],
+            summary: [],
+          },
+          { type: "message", content: [{ type: "output_text", text: "final answer" }] },
+        ],
+        usage: {
+          input_tokens: 40,
+          output_tokens: 12,
+          input_tokens_details: { cached_tokens: 32 },
+          output_tokens_details: { reasoning_tokens: 6 },
+        },
+      });
+    });
+
+    const client = createResponsesClient({
+      providerName: "custom-resp",
+      baseURL: url,
+      auth: { type: "apikey", apiKey: "k" },
+      preserveReasoningInMessages: true,
+    });
+
+    expect(await client.listModels?.()).toEqual(["custom-r1", "custom-flash"]);
+
+    const gen = await client.generate({
+      model: "custom-flash",
+      messages: [
+        { role: "user", content: "q1" },
+        {
+          role: "assistant",
+          content: "checking",
+          reasoningContent: "prior thought",
+          toolCalls: [{ id: "call_1", name: "get_temp", arguments: '{"city":"Tokyo"}' }],
+        },
+        { role: "tool", toolCallId: "call_1", content: "22C" },
+      ],
+    });
+
+    expect(gen.reasoningContent).toBe("plain cot chain");
+    expect(gen.content).toBe("final answer");
+    expect(gen.usage).toEqual({
+      inputTokens: 40,
+      outputTokens: 12,
+      cachedInputTokens: 32,
+      reasoningTokens: 6,
+    });
+
+    const sentInput = seenBodies[0]?.["input"] as Array<Record<string, unknown>>;
+    expect(sentInput[1]).toEqual({
+      type: "reasoning",
+      content: [{ type: "reasoning_text", text: "prior thought" }],
+    });
+    expect(sentInput[2]).toEqual({ type: "message", role: "assistant", content: "checking" });
+    expect(sentInput[3]).toEqual({
+      type: "function_call",
+      call_id: "call_1",
+      name: "get_temp",
+      arguments: '{"city":"Tokyo"}',
+    });
+
+    const streamed = await collectStream(
+      client.stream({
+        model: "custom-flash",
+        maxOutputTokens: 16,
+        messages: [{ role: "user", content: "count" }],
+      }),
+    );
+    expect(streamed.reasoningContent).toBe("part1 part2");
+    expect(streamed.content).toBe("cut");
+    expect(streamed.stopReason).toBe("length");
+    expect(streamed.usage).toEqual({
+      inputTokens: 30,
+      outputTokens: 16,
+      cachedInputTokens: 16,
+      reasoningTokens: 8,
+    });
+  });
+
+  test("createChatCompletionsClient supports fallback reasoning field and omits empty reasoning_content", async () => {
+    let seenBody: Record<string, unknown> = {};
+    const { url } = startMockServer(async (req) => {
+      seenBody = (await req.json()) as Record<string, unknown>;
+      if (seenBody["stream"] === true) {
+        return makeSseResponse([
+          'data: {"choices":[{"delta":{"reasoning":"alt-cot "}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      }
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "done", reasoning: "gateway-cot" } }],
+      });
+    });
+
+    const client = createChatCompletionsClient({
+      baseURL: `${url}/v1`,
+      auth: { type: "apikey", apiKey: "k" },
+      preserveReasoningInMessages: true,
+    });
+
+    const gen = await client.generate({
+      model: "m",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "ok", reasoningContent: "" },
+        { role: "user", content: "next" },
+      ],
+    });
+    expect(gen.reasoningContent).toBe("gateway-cot");
+    const sentMessages = seenBody["messages"] as Array<Record<string, unknown>>;
+    expect("reasoning_content" in (sentMessages[1] ?? {})).toBe(false);
+
+    const streamed = await collectStream(
+      client.stream({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+    );
+    expect(streamed.reasoningContent).toBe("alt-cot ");
+    expect(streamed.content).toBe("hi");
+  });
+
+  test("Anthropic merges parallel tool_results, echoes thinking signature & redacted_thinking, sets interleaved beta, and parses cache creation tokens", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    const seenBodies: Record<string, unknown>[] = [];
+
+    const { url } = startMockServer(async (req) => {
+      seenHeaders.push(Object.fromEntries(req.headers.entries()));
+      const body = (await req.json()) as Record<string, unknown>;
+      seenBodies.push(body);
+      return Response.json({
+        stop_reason: "end_turn",
+        content: [
+          { type: "thinking", thinking: "deep", signature: "sig_abc" },
+          { type: "redacted_thinking", data: "redacted_blob" },
+          { type: "text", text: "done" },
+        ],
+        usage: {
+          input_tokens: 50,
+          output_tokens: 10,
+          cache_read_input_tokens: 20,
+          cache_creation_input_tokens: 15,
+        },
+      });
+    });
+
+    const client = createAnthropicClient({
+      baseURL: `${url}/v1`,
+      auth: { type: "apikey", apiKey: "anth-k" },
+    });
+
+    const res = await client.generate({
+      model: "claude-sonnet-4-5",
+      reasoningEffort: "high",
+      tools: [{ name: "t1", description: "d1", inputSchema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "run two tools" },
+        {
+          role: "assistant",
+          content: "",
+          reasoningContent: "prior thought",
+          reasoningSignature: "sig_prev",
+          redactedReasoning: ["enc_prev"],
+          toolCalls: [
+            { id: "c1", name: "t1", arguments: "{}" },
+            { id: "c2", name: "t1", arguments: "{}" },
+          ],
+        },
+        { role: "tool", toolCallId: "c1", content: "r1" },
+        { role: "tool", toolCallId: "c2", content: "r2" },
+      ],
+    });
+
+    expect(res.reasoningSignature).toBe("sig_abc");
+    expect(res.redactedReasoning).toEqual(["redacted_blob"]);
+    expect(res.usage?.cacheCreationInputTokens).toBe(15);
+    expect(seenHeaders[0]?.["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
+
+    const sentMsgs = seenBodies[0]?.["messages"] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    // Parallel tool results must be merged into a single user message.
+    expect(sentMsgs.length).toBe(3);
+    expect(sentMsgs[1]?.content[0]).toEqual({ type: "thinking", thinking: "prior thought", signature: "sig_prev" });
+    expect(sentMsgs[1]?.content[1]).toEqual({ type: "redacted_thinking", data: "enc_prev" });
+    expect(sentMsgs[2]?.role).toBe("user");
+    expect(sentMsgs[2]?.content.length).toBe(2);
+    expect(sentMsgs[2]?.content[0]?.["type"]).toBe("tool_result");
+    expect(sentMsgs[2]?.content[1]?.["type"]).toBe("tool_result");
+  });
+
+  test("Gemini sends thinkingConfig, captures/echoes thoughtSignature, and merges parallel functionResponse parts", async () => {
+    const seenBodies: Record<string, unknown>[] = [];
+    const { url } = startMockServer(async (req) => {
+      seenBodies.push((await req.json()) as Record<string, unknown>);
+      return Response.json({
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: {
+              parts: [
+                {
+                  functionCall: { id: "gc_2", name: "lookup", args: { q: "x" } },
+                  thoughtSignature: "gem_sig_2",
+                },
+              ],
+            },
+          },
+        ],
+      });
+    });
+
+    const client = createGeminiClient({
+      baseURL: `${url}/v1beta`,
+      auth: { type: "apikey", apiKey: "gem-k" },
+    });
+
+    const res = await client.generate({
+      model: "gemini-2.5-pro",
+      reasoningEffort: "high",
+      messages: [
+        { role: "user", content: "check" },
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: [
+            { id: "gc_1", name: "lookup", arguments: '{"q":"a"}', thoughtSignature: "gem_sig_1" },
+          ],
+        },
+        { role: "tool", toolName: "lookup", toolCallId: "gc_1", content: "res1" },
+        { role: "tool", toolName: "lookup", toolCallId: "gc_1b", content: "res2" },
+      ],
+    });
+
+    expect(res.toolCalls[0]?.thoughtSignature).toBe("gem_sig_2");
+    const genCfg = seenBodies[0]?.["generationConfig"] as Record<string, unknown>;
+    expect(genCfg["thinkingConfig"]).toEqual({ thinkingBudget: 16_384, includeThoughts: true });
+
+    const contents = seenBodies[0]?.["contents"] as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    expect(contents[1]?.parts[0]?.["thoughtSignature"]).toBe("gem_sig_1");
+    // Consecutive tool responses merged into one user turn.
+    expect(contents.length).toBe(3);
+    expect(contents[2]?.role).toBe("user");
+    expect(contents[2]?.parts.length).toBe(2);
+  });
+
+  test("OpenAI Completions uses max_completion_tokens & omits temperature when reasoning is active; Codex Responses forces store=false and stream=true", async () => {
+    const seenBodies: Record<string, unknown>[] = [];
+    const { url } = startMockServer(async (req) => {
+      const body = (await req.json()) as Record<string, unknown>;
+      seenBodies.push(body);
+      if (body["stream"] === true) {
+        return makeSseResponse([
+          'event: response.output_text.delta\ndata: {"delta":"codex ok"}\n\n',
+          'event: response.output_item.done\ndata: {"item":{"type":"reasoning","id":"rs_1","encrypted_content":"enc_123"}}\n\n',
+          'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n',
+        ]);
+      }
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "ok" } }],
+      });
+    });
+
+    const openaiClient = createOpenAiCompletionsClient({
+      baseURL: `${url}/v1`,
+      auth: { type: "apikey", apiKey: "k" },
+    });
+    await openaiClient.generate({
+      model: "o3",
+      reasoningEffort: "high",
+      temperature: 0.5,
+      maxOutputTokens: 1024,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(seenBodies[0]?.["max_completion_tokens"]).toBe(1024);
+    expect("max_tokens" in (seenBodies[0] ?? {})).toBe(false);
+    expect("temperature" in (seenBodies[0] ?? {})).toBe(false);
+
+    const codexClient = createOpenAiResponsesClient({
+      baseURL: `${url}/codex`,
+      isCodexBackend: true,
+      auth: { type: "oauth", accessToken: "tok", accountId: "acc" },
+    });
+    const codexRes = await codexClient.generate({
+      model: "gpt-5",
+      temperature: 0.7,
+      maxOutputTokens: 512,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(codexRes.content).toBe("codex ok");
+    expect(codexRes.reasoningItemId).toBe("rs_1");
+    expect(codexRes.encryptedReasoning).toBe("enc_123");
+    expect(seenBodies[1]?.["stream"]).toBe(true);
+    expect(seenBodies[1]?.["store"]).toBe(false);
+    expect(seenBodies[1]?.["instructions"]).toBe("");
+    expect("temperature" in (seenBodies[1] ?? {})).toBe(false);
+    expect("max_output_tokens" in (seenBodies[1] ?? {})).toBe(false);
+  });
+});
+
+describe("AWS Bedrock Converse & Multi-Provider Presets", () => {
+  test("signs SigV4 requests, sends cachePoints + interleaved thinking, and decodes binary EventStream", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    const seenBodies: Record<string, unknown>[] = [];
+
+    const { url } = startMockServer(async (req) => {
+      seenHeaders.push(Object.fromEntries(req.headers.entries()));
+      const body = (await req.json()) as Record<string, unknown>;
+      seenBodies.push(body);
+
+      if (req.url.endsWith("/converse-stream")) {
+        const frames = [
+          encodeAwsEventStreamFrame(
+            { ":event-type": "contentBlockDelta" },
+            JSON.stringify({ contentBlockIndex: 0, delta: { reasoningContent: { text: "cot " } } }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "contentBlockDelta" },
+            JSON.stringify({ contentBlockIndex: 0, delta: { reasoningContent: { signature: "bsig_1" } } }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "contentBlockDelta" },
+            JSON.stringify({ contentBlockIndex: 1, delta: { text: "hello bedrock" } }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "contentBlockStart" },
+            JSON.stringify({ contentBlockIndex: 2, start: { toolUse: { toolUseId: "bt_1", name: "ping" } } }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "contentBlockDelta" },
+            JSON.stringify({ contentBlockIndex: 2, delta: { toolUse: { input: '{"ok":true}' } } }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "messageStop" },
+            JSON.stringify({ stopReason: "tool_use" }),
+          ),
+          encodeAwsEventStreamFrame(
+            { ":event-type": "metadata" },
+            JSON.stringify({
+              usage: { inputTokens: 80, outputTokens: 20, cacheReadInputTokens: 60, cacheWriteInputTokens: 10 },
+            }),
+          ),
+        ];
+        const totalLen = frames.reduce((sum, f) => sum + f.byteLength, 0);
+        const combined = new Uint8Array(totalLen);
+        let offset = 0;
+        for (const frame of frames) {
+          combined.set(frame, offset);
+          offset += frame.byteLength;
+        }
+        return new Response(combined, {
+          status: 200,
+          headers: { "Content-Type": "application/vnd.amazon.eventstream" },
+        });
+      }
+
+      return Response.json({
+        stopReason: "end_turn",
+        output: {
+          message: {
+            role: "assistant",
+            content: [
+              { reasoningContent: { reasoningText: { text: "thought", signature: "sig_b" } } },
+              { text: "bedrock reply" },
+            ],
+          },
+        },
+        usage: { inputTokens: 100, outputTokens: 15, cacheReadInputTokens: 70, cacheWriteInputTokens: 25 },
+      });
+    });
+
+    const signed = signAwsSigV4({
+      method: "POST",
+      url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4/converse",
+      body: "{}",
+      region: "us-east-1",
+      service: "bedrock",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      sessionToken: "sess-tok",
+      date: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect(signed["Authorization"]).toContain("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/bedrock/aws4_request");
+    expect(signed["x-amz-security-token"]).toBe("sess-tok");
+    expect(sanitizeErrorText(signed["Authorization"] ?? "")).not.toContain("AKIAIOSFODNN7EXAMPLE");
+
+    const client = createBedrockClient({
+      baseURL: url,
+      region: "us-east-1",
+      auth: {
+        type: "aws-sigv4",
+        accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+        secretAccessKey: "secret",
+        region: "us-east-1",
+      },
+    });
+
+    const gen = await client.generate({
+      model: "anthropic.claude-sonnet-4-5",
+      systemPrompt: "Be concise",
+      reasoningEffort: "high",
+      tools: [{ name: "ping", description: "Ping", inputSchema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "q1" },
+        {
+          role: "assistant",
+          content: "",
+          reasoningContent: "prev",
+          reasoningSignature: "sig_prev",
+          toolCalls: [{ id: "t1", name: "ping", arguments: "{}" }],
+        },
+        { role: "tool", toolCallId: "t1", content: "pong" },
+      ],
+    });
+
+    expect(gen.content).toBe("bedrock reply");
+    expect(gen.reasoningContent).toBe("thought");
+    expect(gen.reasoningSignature).toBe("sig_b");
+    expect(gen.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 15,
+      cachedInputTokens: 70,
+      cacheCreationInputTokens: 25,
+    });
+    const firstBody = seenBodies[0];
+    expect(firstBody).toBeDefined();
+    expect(seenHeaders[0]?.["authorization"]).toContain("AWS4-HMAC-SHA256");
+    expect((firstBody?.["system"] as unknown[] | undefined)?.at(-1)).toEqual({ cachePoint: { type: "default" } });
+    expect(((firstBody?.["toolConfig"] as { tools?: unknown[] } | undefined)?.tools)?.at(-1)).toEqual({
+      cachePoint: { type: "default" },
+    });
+    expect(firstBody?.["additionalModelRequestFields"]).toEqual({
+      thinking: { type: "enabled", budget_tokens: 16_384 },
+      anthropic_beta: ["interleaved-thinking-2025-05-14"],
+    });
+
+    const streamed = await collectStream(
+      client.stream({
+        model: "anthropic.claude-sonnet-4-5",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    expect(streamed.reasoningContent).toBe("cot ");
+    expect(streamed.reasoningSignature).toBe("bsig_1");
+    expect(streamed.content).toBe("hello bedrock");
+    expect(streamed.toolCalls).toEqual([{ id: "bt_1", name: "ping", arguments: '{"ok":true}' }]);
+    expect(streamed.stopReason).toBe("tool_calls");
+    expect(streamed.usage).toEqual({
+      inputTokens: 80,
+      outputTokens: 20,
+      cachedInputTokens: 60,
+      cacheCreationInputTokens: 10,
+    });
+  });
+
+  test("dispatches declarative multi-provider presets via createProviderClient", () => {
+    expect(Object.keys(PROVIDER_PRESETS).length).toBeGreaterThanOrEqual(25);
+    expect(getProviderPreset("deepseek-responses")?.transport).toBe("openai-responses");
+    expect(getProviderPreset("openrouter")?.preserveReasoningInMessages).toBe(true);
+
+    for (const type of ["bedrock", "deepseek-responses", "openrouter", "groq", "moonshotai-cn", "minimax-cn", "zai-coding-cn", "qwen-cn", "xai"]) {
+      const c = createProviderClient(
+        { name: `p-${type}`, type, models: [{ id: "m1" }] },
+        { type: "apikey", apiKey: "test-key" },
+      );
+      expect(c.provider).toBe(`p-${type}`);
+    }
   });
 });

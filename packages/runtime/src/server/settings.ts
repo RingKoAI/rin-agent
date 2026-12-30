@@ -3,11 +3,13 @@
  */
 import {
   DEFAULT_COMPACTION_SETTINGS,
+  DEFAULT_THINKING_LEVEL,
   WORKFLOW_PRESETS,
   findModelConfig,
   isThinkingLevel,
   loadConfigFile,
   modelThinkingLevels,
+  parsePermissionMode,
   parseRuntimeConfig,
   parseThinkingLevel,
   parseWorkflowPreset,
@@ -45,6 +47,7 @@ export interface RkhInfo {
   access: { id: string; label: string; summary: string };
   accessMode: AccessMode;
   permissionPreset: PermissionPreset | "custom";
+  runtimeMode: PermissionMode;
   sandboxMode: "read-only" | "workspace-write" | "danger-full-access";
   permission: AccessMode;
   mode: { id: string; label: string; description: string | null };
@@ -141,6 +144,7 @@ export function buildInfo(ctx: ServerContext): RkhInfo {
     access: accessInfo(accessMode),
     accessMode,
     permissionPreset: permissionPresetForMode(runtime.mode),
+    runtimeMode: runtime.mode,
     sandboxMode: runtime.mode === "read-only" ? "read-only" : "workspace-write",
     permission: accessMode,
     mode: {
@@ -294,6 +298,37 @@ export function setUpdatesSetting(ctx: ServerContext, body: Record<string, unkno
 }
 
 export function setAccessSetting(ctx: ServerContext, body: Record<string, unknown>): SettingsResult {
+  if (body.runtimeMode !== undefined) {
+    if (typeof body.runtimeMode !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        error: 'runtimeMode must be "read-only" | "agent" | "orchestrator" | "autopilot".',
+      };
+    }
+    let parsedMode: PermissionMode;
+    try {
+      parsedMode = parsePermissionMode(body.runtimeMode);
+    } catch (error) {
+      return { ok: false, status: 400, error: errorMessageOf(error) };
+    }
+    if (ctx.activeRuns.size > 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: "Finish active runs before changing permissions.",
+      };
+    }
+    try {
+      const stored = loadStoredConfig(ctx);
+      saveConfigFile({ ...stored, mode: parsedMode }, ctx.configPath, ctx.env);
+      ctx.harness.setMode(parsedMode);
+      ctx.sync.publish("config");
+      return { ok: true, info: buildInfo(ctx) };
+    } catch (error) {
+      return { ok: false, status: 500, error: errorMessageOf(error) };
+    }
+  }
   if (body.preset !== undefined) {
     if (
       body.preset !== "read-only"
@@ -396,7 +431,10 @@ export function reloadSetting(ctx: ServerContext): SettingsResult {
     if (stored.model !== undefined) {
       ctx.harness.setModel(stored.model);
     }
-    const thinking = stored.thinking !== undefined ? parseThinkingLevel(stored.thinking) : undefined;
+    const thinking =
+      stored.thinking !== undefined
+        ? (parseThinkingLevel(stored.thinking) ?? DEFAULT_THINKING_LEVEL)
+        : DEFAULT_THINKING_LEVEL;
     ctx.harness.setThinkingLevel(thinking);
     ctx.harness.setCompactionSettings({
       ...DEFAULT_COMPACTION_SETTINGS,

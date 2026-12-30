@@ -8,6 +8,8 @@ import {
   type ProviderConfig,
 } from "@ringko-ai/configs";
 import {
+  DEFAULT_BEDROCK_REGION,
+  getProviderPreset,
   refreshAnthropicToken,
   refreshGeminiToken,
   refreshOpenAiToken,
@@ -55,11 +57,31 @@ function isLoopbackBaseUrl(baseURL?: string): boolean {
 }
 
 function isOptionalKeyProviderType(providerType: string): boolean {
-  return providerType === "custom" || providerType === "openai-compatible";
+  return (
+    providerType === "custom"
+    || providerType === "openai-compatible"
+    || providerType === "custom-responses"
+    || providerType === "responses-compatible"
+  );
+}
+
+function isBedrockProviderType(providerType: string): boolean {
+  return (
+    providerType === "bedrock"
+    || providerType === "aws-bedrock"
+    || providerType === "amazon-bedrock"
+  );
+}
+
+function envVarsForProviderType(providerType: string): readonly string[] {
+  const explicit = ENV_VARS_BY_PROVIDER_TYPE[providerType];
+  if (explicit !== undefined) return explicit;
+  const presetEnv = getProviderPreset(providerType)?.defaultEnvKey;
+  return presetEnv !== undefined ? [presetEnv] : [];
 }
 
 function resolveEnvApiKey(providerType: string, env: NodeJS.ProcessEnv): string | undefined {
-  const candidates = ENV_VARS_BY_PROVIDER_TYPE[providerType] ?? [];
+  const candidates = envVarsForProviderType(providerType);
   for (const envVar of candidates) {
     const raw = env[envVar]?.trim();
     if (raw !== undefined && raw.length > 0) {
@@ -186,11 +208,31 @@ export async function resolveProviderAuth(
     return { type: "apikey", apiKey: envKey };
   }
 
+  if (isBedrockProviderType(normalizedType)) {
+    const accessKeyId = env["AWS_ACCESS_KEY_ID"]?.trim();
+    const secretAccessKey = env["AWS_SECRET_ACCESS_KEY"]?.trim();
+    if (accessKeyId && secretAccessKey) {
+      const sessionToken = env["AWS_SESSION_TOKEN"]?.trim();
+      const region =
+        provider.region?.trim()
+        || env["AWS_REGION"]?.trim()
+        || env["AWS_DEFAULT_REGION"]?.trim()
+        || DEFAULT_BEDROCK_REGION;
+      return {
+        type: "aws-sigv4",
+        accessKeyId,
+        secretAccessKey,
+        ...(sessionToken ? { sessionToken } : {}),
+        region,
+      };
+    }
+  }
+
   if (isOptionalKeyProviderType(normalizedType) && isLoopbackBaseUrl(provider.baseURL)) {
     return { type: "apikey", apiKey: LOCAL_PLACEHOLDER_API_KEY };
   }
 
-  const expectedEnvVars = ENV_VARS_BY_PROVIDER_TYPE[normalizedType];
+  const expectedEnvVars = envVarsForProviderType(normalizedType);
   const hint = expectedEnvVars !== undefined && expectedEnvVars.length > 0
     ? `Configure a key in auth.json for "${provider.name}" or set ${expectedEnvVars.join(" / ")}.`
     : `Configure an API key in auth.json for "${provider.name}".`;

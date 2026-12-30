@@ -35,7 +35,7 @@ export function ThinkingPicker() {
   }
 
   function choose(level: string): void {
-    if (level === current) return
+    if (level === app.info?.thinking) return
     setThinking(level)
       .then(() => {
         app.refreshInfo()

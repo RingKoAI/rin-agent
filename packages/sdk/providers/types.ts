@@ -6,12 +6,17 @@ export interface ToolCall {
   readonly id: string;
   readonly name: string;
   readonly arguments: string;
+  readonly thoughtSignature?: string;
 }
 
 export interface ChatMessage {
   readonly role: ChatRole;
   readonly content: string;
   readonly reasoningContent?: string;
+  readonly reasoningSignature?: string;
+  readonly redactedReasoning?: readonly string[];
+  readonly reasoningItemId?: string;
+  readonly encryptedReasoning?: string;
   readonly toolCalls?: readonly ToolCall[];
   readonly toolCallId?: string;
   readonly toolName?: string;
@@ -27,6 +32,7 @@ export interface UsageMetrics {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cachedInputTokens?: number;
+  readonly cacheCreationInputTokens?: number;
   readonly reasoningTokens?: number;
 }
 
@@ -51,6 +57,13 @@ export type ReasoningEffort =
 export type StreamEvent =
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "reasoning_delta"; readonly text: string }
+  | { readonly type: "reasoning_signature"; readonly signature: string }
+  | { readonly type: "redacted_reasoning"; readonly data: string }
+  | {
+      readonly type: "reasoning_metadata";
+      readonly itemId?: string;
+      readonly encryptedContent?: string;
+    }
   | {
       readonly type: "tool_call_delta";
       readonly index: number;
@@ -76,6 +89,10 @@ export interface GenerateRequest {
 export interface GenerateResponse {
   readonly content: string;
   readonly reasoningContent?: string;
+  readonly reasoningSignature?: string;
+  readonly redactedReasoning?: readonly string[];
+  readonly reasoningItemId?: string;
+  readonly encryptedReasoning?: string;
   readonly toolCalls: readonly ToolCall[];
   readonly stopReason: StopReason;
   readonly usage?: UsageMetrics;
@@ -83,7 +100,14 @@ export interface GenerateResponse {
 
 export type ProviderAuth =
   | { readonly type: "apikey"; readonly apiKey: string }
-  | { readonly type: "oauth"; readonly accessToken: string; readonly accountId?: string };
+  | { readonly type: "oauth"; readonly accessToken: string; readonly accountId?: string }
+  | {
+      readonly type: "aws-sigv4";
+      readonly accessKeyId: string;
+      readonly secretAccessKey: string;
+      readonly sessionToken?: string;
+      readonly region: string;
+    };
 
 export interface ProviderClient {
   readonly provider: string;
@@ -138,6 +162,9 @@ export function buildBearerAuthHeaders(
       headers[key] = value;
     }
   }
+  if (auth.type === "aws-sigv4") {
+    throw new RangeError("AWS SigV4 auth cannot be used with Bearer token headers.");
+  }
   const token = auth.type === "apikey" ? auth.apiKey : auth.accessToken;
   if (token.length === 0) {
     throw new RangeError("Provider credential must not be empty.");
@@ -159,6 +186,10 @@ interface ToolCallAccumulator {
 export async function collectStream(events: AsyncIterable<StreamEvent>): Promise<GenerateResponse> {
   const textParts: string[] = [];
   const reasoningParts: string[] = [];
+  const signatureParts: string[] = [];
+  const redactedReasoning: string[] = [];
+  let reasoningItemId: string | undefined;
+  let encryptedReasoning: string | undefined;
   const deltas = new Map<number, ToolCallAccumulator>();
   const completedById = new Map<string, ToolCall>();
   const completedOrder: ToolCall[] = [];
@@ -172,6 +203,20 @@ export async function collectStream(events: AsyncIterable<StreamEvent>): Promise
         break;
       case "reasoning_delta":
         reasoningParts.push(event.text);
+        break;
+      case "reasoning_signature":
+        signatureParts.push(event.signature);
+        break;
+      case "redacted_reasoning":
+        if (event.data.length > 0) redactedReasoning.push(event.data);
+        break;
+      case "reasoning_metadata":
+        if (event.itemId !== undefined && event.itemId.length > 0) {
+          reasoningItemId = event.itemId;
+        }
+        if (event.encryptedContent !== undefined && event.encryptedContent.length > 0) {
+          encryptedReasoning = event.encryptedContent;
+        }
         break;
       case "tool_call_delta": {
         const existing = deltas.get(event.index) ?? { id: "", name: "", arguments: "" };
@@ -230,9 +275,14 @@ export async function collectStream(events: AsyncIterable<StreamEvent>): Promise
   }
 
   const reasoningContent = reasoningParts.join("");
+  const reasoningSignature = signatureParts.join("");
   return {
     content: textParts.join(""),
     ...(reasoningContent.length > 0 ? { reasoningContent } : {}),
+    ...(reasoningSignature.length > 0 ? { reasoningSignature } : {}),
+    ...(redactedReasoning.length > 0 ? { redactedReasoning } : {}),
+    ...(reasoningItemId !== undefined ? { reasoningItemId } : {}),
+    ...(encryptedReasoning !== undefined ? { encryptedReasoning } : {}),
     toolCalls,
     stopReason,
     ...(usage !== undefined ? { usage } : {}),

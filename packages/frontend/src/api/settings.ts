@@ -2,7 +2,21 @@
 
 import { BASE, UnauthorizedError, authHeaders } from "./http";
 import { splitUploadBatches } from "../lib/attachment-intake";
-import type { AccessMode, BusyEnterMode, PermissionPreset, Info, UploadedFile } from "../api";
+import type { AccessMode, BusyEnterMode, PermissionPreset, RuntimeMode, Info, UploadedFile } from "../api";
+
+export async function setRuntimeMode(runtimeMode: RuntimeMode): Promise<Info> {
+  const response = await fetch(`${BASE}/api/access`, {
+    method: "POST",
+    headers: authHeaders({ "content-type": "application/json" }),
+    body: JSON.stringify({ runtimeMode }),
+  });
+  if (response.status === 401) throw new UnauthorizedError();
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null) as { error?: unknown } | null;
+    throw new Error(typeof detail?.error === "string" ? detail.error : `Mode switch failed (${response.status}).`);
+  }
+  return await response.json() as Info;
+}
 
 export async function setPermissionPreset(preset: PermissionPreset): Promise<Info> {
   const response = await fetch(`${BASE}/api/access`, { method: "POST", headers: authHeaders({ "content-type": "application/json" }), body: JSON.stringify({ preset }) });

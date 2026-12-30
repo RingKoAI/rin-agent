@@ -27,9 +27,14 @@ export function ToolCallList({ calls, results, busy, showDetails, t }: { calls: 
           {target && <span className="min-w-0 truncate text-muted-foreground" title={target}>{target}</span>}
           <span className={cn('ml-auto shrink-0', result?.failed ? 'text-destructive' : 'text-muted-foreground')}>{status}</span>
         </>
-        return showDetails ? (
-          <details key={call.id} className="rounded-md border bg-muted/20 text-xs">
-            <summary className="flex min-w-0 cursor-pointer items-center gap-2 px-3 py-1.5">{heading}</summary>
+        return (
+          <details key={call.id} open={showDetails} className="rounded-md border bg-muted/20 text-xs">
+            <summary className="flex min-w-0 cursor-pointer flex-wrap items-center gap-2 px-3 py-1.5">
+              {heading}
+              {!showDetails && result ? (
+                <span className={cn('w-full truncate pl-5', result.failed ? 'text-destructive' : 'text-muted-foreground')}>{summary}</span>
+              ) : null}
+            </summary>
             <div className="space-y-2 border-t px-3 py-2">
               {diff ? <ToolDiff path={target ?? ''} diff={diff} /> : null}
               <div className="text-muted-foreground">{t('message.arguments')}</div>
@@ -38,14 +43,6 @@ export function ToolCallList({ calls, results, busy, showDetails, t }: { calls: 
               <pre className={cn('max-h-80 overflow-auto whitespace-pre-wrap break-all font-mono', result?.failed && 'text-destructive')}>{result?.content ?? status}</pre>
             </div>
           </details>
-        ) : (
-          <div key={call.id} className="min-w-0 rounded-md border bg-muted/20 px-3 py-1.5 text-xs">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              {heading}
-              {result && <span className={cn('w-full truncate pl-5', result.failed ? 'text-destructive' : 'text-muted-foreground')}>{summary}</span>}
-            </div>
-            {diff ? <ToolDiff path={target ?? ''} diff={diff} /> : null}
-          </div>
         )
       })}
     </div>

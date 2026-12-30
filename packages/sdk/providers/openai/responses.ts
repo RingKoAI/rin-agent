@@ -14,9 +14,14 @@ export function createOpenAiResponsesClient(options: OpenAiClientOptions): Provi
   const defaultBaseUrl = options.auth.type === "oauth"
     ? DEFAULT_CODEX_BASE_URL
     : DEFAULT_OPENAI_BASE_URL;
+  const resolvedBaseUrl = options.baseURL ?? defaultBaseUrl;
+  const isCodex =
+    options.isCodexBackend
+    ?? (options.auth.type === "oauth" && resolvedBaseUrl.includes("chatgpt.com/backend-api/codex"));
   return createResponsesClient({
     ...options,
     providerName: options.providerName ?? "openai",
-    baseURL: options.baseURL ?? defaultBaseUrl,
+    baseURL: resolvedBaseUrl,
+    isCodexBackend: isCodex,
   });
 }

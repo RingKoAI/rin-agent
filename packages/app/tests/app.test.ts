@@ -580,4 +580,67 @@ describe("app commands", () => {
     expect(out).toContain("[autopilot] iteration 2/5 completed=true");
     expect(out).toContain("iterations=2 completed=true");
   });
+
+  it("lists built-in sub-swarm workflows and supports swarm execution in autopilot mode", async () => {
+    const parsedWf = parseAppArgs(["workflows"]);
+    expect(parsedWf.command).toBe("workflows");
+
+    const home = createTempDir("rin-app-wf-home-");
+    const workspace = createTempDir("rin-app-wf-ws-");
+    const configPath = join(home, "config.json");
+    const env: NodeJS.ProcessEnv = { RIN_HOME: home };
+
+    const mock = createMockOpenAiServer(() => createTextSseResponse("Explored repository."));
+    activeMocks.push(mock);
+
+    saveConfigFile(
+      {
+        mode: "agent",
+        workflow: "request-review",
+        model: "local/mock-model",
+        providers: [
+          {
+            name: "local",
+            type: "openai-compatible",
+            baseURL: mock.url,
+            models: [{ id: "mock-model" }],
+          },
+        ],
+      },
+      configPath,
+      env,
+    );
+
+    const wfCap = createCaptureIo();
+    const wfCode = await runApp(
+      ["workflows", "--config", configPath, "--workspace", workspace],
+      wfCap.io,
+      { env },
+    );
+    expect(wfCode).toBe(0);
+    const wfOut = wfCap.stdout.join("\n");
+    expect(wfOut).toContain("explore | Explore");
+    expect(wfOut).toContain("frontend | Frontend");
+    expect(wfOut).toContain("orchestrator | Orchestrator");
+
+    const swarmCap = createCaptureIo();
+    const swarmCode = await runApp(
+      [
+        "swarm",
+        "--mode",
+        "autopilot",
+        "--workflow-id",
+        "explore",
+        "--config",
+        configPath,
+        "--workspace",
+        workspace,
+        "Inspect workspace",
+      ],
+      swarmCap.io,
+      { env },
+    );
+    expect(swarmCode).toBe(0);
+    expect(swarmCap.stdout.join("\n")).toContain("[explorer | local/mock-model | ok]");
+  });
 });

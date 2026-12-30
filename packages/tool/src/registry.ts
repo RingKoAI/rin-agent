@@ -4,6 +4,7 @@ import {
   type PermissionMode,
   type WorkflowPreset,
 } from "@ringko-ai/configs";
+import type { AskUserHandler } from "./ask/ask.ts";
 
 export type ToolRiskLevel = "read" | "write" | "execute";
 
@@ -19,6 +20,7 @@ export interface ToolContext {
   readonly workflow: WorkflowPreset;
   readonly signal?: AbortSignal;
   readonly requestApproval?: (request: ToolApprovalRequest) => Promise<boolean>;
+  readonly askUser?: AskUserHandler;
 }
 
 export interface ToolResult {
